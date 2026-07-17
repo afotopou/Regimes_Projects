@@ -1,0 +1,30 @@
+name: regimes
+channels:
+  - defaults
+dependencies:
+  - ipykernel
+  - jupyter
+  - numpy=1.26.4
+  - pandas=2.2.3
+  - python=3.11
+  - scikit-learn=1.5.1
+  - scipy=1.13.1
+  - statsmodels=0.14.4
+  - matplotlib
+  - openpyxl
+  - plotly=5.9.0
+  - requests
+  - seaborn
+  - tqdm
+  - xlrd
+  - xlsxwriter
+  - ipywidgets
+  - nbformat
+  - pyarrow
+  - clarabel
+  - osqp
+  - scs
+  - cvxpy=1.5.3
+  - yfinance
+  - pandas-datareader
+prefix: /opt/anaconda3/envs/regimes
