@@ -22,6 +22,8 @@ def plot_factor_timing_performance(
     factor_cols=None,
     normalization="gross",
     plot_start_date=None,
+    transaction_cost=None,
+    turnover_method="simple",
 ):
     """
     Plot performance of multiple factor-timing weight dataframes.
@@ -144,13 +146,17 @@ def plot_factor_timing_performance(
         
         if plot_start_date is not None:
             weights_df = weights_df.loc[weights_df.index >= plot_start_date]
-    
+
+
         portfolio_returns = compute_portfolio_returns(
             weights_df=weights_df,
             ff6_df=ff6_df,
             factor_cols=factor_cols,
             normalization=normalization,
+            transaction_cost=transaction_cost,
+            turnover_method=turnover_method,
         )
+
 
         common_dates = portfolio_returns.index.intersection(
             benchmark_returns.index

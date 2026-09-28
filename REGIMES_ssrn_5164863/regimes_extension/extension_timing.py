@@ -109,18 +109,24 @@ class FactorTimingWeights:
         )
 
     # SIMPLE METHOD 
-    
+
     def simple(
     self,
     start_date,
     percentile=20,
+    distance_metric="euclidean",
     ) -> pd.DataFrame:
+
         """
         Simple factor timing approach based on nearest economic states.
     
         percentile can be:
         - a single number, applied to all factors
         - a list/tuple/array with one percentile per factor
+
+        distance_metric : {"euclidean", "mahalanobis"}, default "euclidean"
+            Distance measure used to identify historically similar
+            economic states.
         """
     
         ff6 = self.ff6_df.copy()
@@ -166,8 +172,11 @@ class FactorTimingWeights:
         )
     
         for T in valid_dates:
-    
-            distances_df = distance_econ(econ_clean, T)
+            distances_df = distance_econ(
+                    econ_clean,
+                    T,
+                    distance_metric=distance_metric,
+                )
             prediction_date = T + pd.offsets.MonthEnd(1)
     
             if distances_df.empty:
@@ -225,7 +234,7 @@ class FactorTimingWeights:
 
 
      
-      # OPTIMIZED PERCENTILE METHOD
+    # OPTIMIZED PERCENTILE METHOD
 
     def optimal_percentile(
             self,
@@ -241,7 +250,9 @@ class FactorTimingWeights:
             features_df=None,
             distance_cols=None,
             min_obs=None,
+            distance_metric="euclidean",
         ):
+            
         """
         Adaptive percentile timing rule.
         Uses different scan methods based on simple average comparison or normal/non-parametric test
@@ -444,13 +455,24 @@ class FactorTimingWeights:
             # -----------------------------
             # Distance using economic_variables
             # -----------------------------
-            x_T_distance = econ.loc[T, distance_cols]
-            hist_X_distance = econ.loc[hist_dates_valid, distance_cols]
-        
-            distances = np.sqrt(
-                ((hist_X_distance - x_T_distance) ** 2).sum(axis=1)
+
+            distance_data = econ.loc[
+                hist_dates_valid.union(pd.Index([T])),
+                distance_cols,
+            ].sort_index()
+            
+            distances_df = distance_econ(
+                distance_data,
+                T,
+                distance_metric=distance_metric,
             )
-        
+            
+            distances = distances_df["distance"]
+            
+            # Keep only dates that satisfy the regression-data restrictions
+            distances = distances.loc[
+            distances.index.intersection(hist_dates_valid)
+            ]
             cutoff = np.percentile(distances, percentile)
             selected_dates = distances[distances <= cutoff].index
         
@@ -665,6 +687,12 @@ class FactorTimingWeights:
                 return pd.Series(dtype=float)
         
             distances_df = distance_econ(econ_window, target_econ_date)
+
+            distances_df = distance_econ(
+                econ_window,
+                target_econ_date,
+                distance_metric=distance_metric,
+            )
             
             if distances_df.empty:
                 return pd.Series(dtype=float)
@@ -954,13 +982,13 @@ class FactorTimingWeights:
         return weights_with_percentiles_df, predicted_factor_returns_df
     
 
-
 def compute_simple_factor_timing(
     ff6_df,
     economic_variables_df,
     start_date,
     percentile=20,
     factor_cols=None,
+    distance_metric="euclidean",
 ):
     """
     Functional wrapper around ``FactorTimingWeights.simple``.
@@ -970,12 +998,14 @@ def compute_simple_factor_timing(
         economic_variables_df=economic_variables_df,
         factor_cols=factor_cols,
     )
+    
     return model.simple(
         start_date=start_date,
         percentile=percentile,
+        distance_metric=distance_metric,
     )
 
-
+    
 def _run_optimal_percentile_one_factor(
     factor,
     ff6_df,
@@ -1014,6 +1044,7 @@ def compute_optimal_percentile_timing(
     features_df=None,
     distance_cols=None,
     min_obs=None,
+    distance_metric="euclidean",
     n_jobs=1,
     verbose=0,
     backend="loky",
@@ -1045,6 +1076,7 @@ def compute_optimal_percentile_timing(
 
     factor_cols = list(factor_cols)
 
+
     kwargs = {
         "start_date": start_date,
         "alpha": alpha,
@@ -1057,6 +1089,7 @@ def compute_optimal_percentile_timing(
         "features_df": features_df,
         "distance_cols": distance_cols,
         "min_obs": min_obs,
+        "distance_metric": distance_metric,
     }
 
     if n_jobs == 1:

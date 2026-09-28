@@ -134,7 +134,9 @@ def compute_portfolio_returns(
     weights_df,
     ff6_df,
     factor_cols=None,
-    normalization="gross"
+    normalization="gross",
+    transaction_cost=None,
+    turnover_method="simple",
 ):
     """
     Compute portfolio returns using factor timing weights.
@@ -143,28 +145,52 @@ def compute_portfolio_returns(
     -------------------------------------
     Weights at time T are computed using information up to T.
     They are applied to returns at time T+1 via a 1-period shift.
-    
-    Portfolio construction
-    ----------------------
-    Each factor position is +1 or -1, and the portfolio is
-    equal-weighted across all factors:
-        weight per factor = ±1 / N
 
     Parameters
     ----------
     weights_df : pd.DataFrame
-        DataFrame of +1 / -1 factor weights indexed by month T.
+        Factor weights indexed by information / portfolio-selection month T.
 
     ff6_df : pd.DataFrame
-        DataFrame of monthly factor returns.
+        Monthly factor returns.
 
     factor_cols : list or None
         Factor columns to use. Default:
         ["MKT_RF", "SMB", "HML", "RMW", "CMA", "MOM"]
 
-     normalization : {"gross", "net"}
+    normalization : {"gross", "net"}, default "gross"
         Weight normalization method.
 
+    transaction_cost : float or None, default None
+        Round-trip transaction cost expressed as a decimal.
+
+        Examples:
+            None  -> no transaction costs
+            0.001 -> 10 bps round trip
+            0.002 -> 20 bps round trip
+            0.005 -> 50 bps round trip
+            0.010 -> 100 bps round trip
+
+        Transaction costs are computed from normalized portfolio weights.
+
+    turnover_method : {"simple", "drifted"}, default "simple"
+
+        "simple":
+            TO_t = 0.5 * sum_i |w_{i,t} - w_{i,t-1}|
+
+        "drifted":
+            Previous target weights are first allowed to drift with
+            realized factor returns before comparison with the new target:
+
+                w_tilde_{i,t}
+                    = w_{i,t-1} * (1 + r_{i,t})
+                      / (1 + R_{p,t})
+
+                TO_t
+                    = 0.5 * sum_i |w_{i,t} - w_tilde_{i,t}|
+
+        The drifted method is an approximate portfolio-weight interpretation
+        when the inputs are long-short factor exposures.
 
     Normalization options
     ---------------------
@@ -173,72 +199,142 @@ def compute_portfolio_returns(
         This gives constant gross exposure of 1.
 
     normalization="net":
-        Normalize so signed weights sum to 1.
-        If signed weights sum to zero, positive weights are scaled by
-        2 / sum_positive and negative weights by 1 / sum_positive.
-        This keeps the total signed weight equal to 1.
+        Normalize so signed weights sum to +1 or -1.
+
+        If signed weights sum to zero, positive weights are scaled so
+        the long leg sums to +2 and the short leg to -1, giving net
+        exposure +1.
+
+    Transaction-cost timing
+    -----------------------
+    Suppose weights selected at month T are w_T.
+
+    These weights are applied to returns during T+1.
+
+    The cost of changing from the previous target portfolio to w_T is
+    therefore charged against the portfolio return realized during T+1.
+
+    Thus:
+
+        R_net,T+1 = R_gross,T+1 - TC_T
+
+    The first available portfolio observation has turnover set to zero,
+    because no previous portfolio weight is available.
 
     Returns
     -------
     portfolio_returns : pd.Series
-        Monthly out-of-sample portfolio returns.
+        Monthly out-of-sample portfolio returns after transaction costs
+        when transaction_cost is nonzero.
+
+        Return type and structure are unchanged from the original function.
     """
 
     if factor_cols is None:
-        factor_cols = ["MKT_RF", "SMB", "HML", "RMW", "CMA", "MOM"]
+        factor_cols = [
+            "MKT_RF",
+            "SMB",
+            "HML",
+            "RMW",
+            "CMA",
+            "MOM",
+        ]
+
+    if transaction_cost is None:
+        transaction_cost = 0.0
+
+    if transaction_cost < 0:
+        raise ValueError(
+            "transaction_cost must be None or a non-negative number."
+        )
+
+    if turnover_method not in ["simple", "drifted"]:
+        raise ValueError(
+            "turnover_method must be either 'simple' or 'drifted'."
+        )
 
     weights = weights_df.copy()
     returns = ff6_df.copy()
 
-    weights.index = pd.to_datetime(weights.index).to_period("M").to_timestamp("M")
-    returns.index = pd.to_datetime(returns.index).to_period("M").to_timestamp("M")
+    weights.index = (
+        pd.to_datetime(weights.index)
+        .to_period("M")
+        .to_timestamp("M")
+    )
+
+    returns.index = (
+        pd.to_datetime(returns.index)
+        .to_period("M")
+        .to_timestamp("M")
+    )
 
     weights = weights.sort_index()
     returns = returns.sort_index()
 
+    # ------------------------------------------------------------
     # Apply weights from T to returns at T+1
-    #Timing Convention
-    #-----------------
-    #For month T, only information available through T is used.
-    #Predictions are for T+1.
-    
+    #
+    # At return date T+1:
+    # shifted_weights.loc[T+1] = weights.loc[T]
+    # ------------------------------------------------------------
+
     shifted_weights = weights.shift(1)
-    
-    
 
     common_dates = shifted_weights.index.intersection(returns.index)
 
-    shifted_weights = shifted_weights.loc[common_dates, factor_cols]
-    returns = returns.loc[common_dates, factor_cols]
+    shifted_weights = shifted_weights.loc[
+        common_dates,
+        factor_cols,
+    ]
+
+    returns = returns.loc[
+        common_dates,
+        factor_cols,
+    ]
 
     valid_dates = shifted_weights.dropna(how="any").index
 
     shifted_weights = shifted_weights.loc[valid_dates]
     returns = returns.loc[valid_dates]
 
+    # ------------------------------------------------------------
+    # Normalize portfolio weights
+    # ------------------------------------------------------------
+
     if normalization == "gross":
 
         gross_exposure = shifted_weights.abs().sum(axis=1)
         gross_exposure = gross_exposure.replace(0, np.nan)
 
-        normalized_weights = shifted_weights.div(gross_exposure, axis=0)
+        normalized_weights = shifted_weights.div(
+            gross_exposure,
+            axis=0,
+        )
 
     elif normalization == "net":
 
         row_sums = shifted_weights.sum(axis=1)
 
-        normalized_weights = shifted_weights.copy().astype(float)
+        normalized_weights = (
+            shifted_weights.copy().astype(float)
+        )
 
         non_zero_rows = row_sums != 0
         zero_rows = row_sums == 0
 
-        # Normal case: signed weights sum is not zero
+        # Non-zero net exposure:
+        # preserve portfolio direction and normalize net magnitude to 1
         normalized_weights.loc[non_zero_rows] = (
             shifted_weights.loc[non_zero_rows]
-            .div(row_sums.loc[non_zero_rows], axis=0)
+            .div(
+                row_sums.loc[non_zero_rows].abs(),
+                axis=0,
+            )
         )
 
-        # Special case: signed weights sum to zero
+        # Zero-net exposure:
+        # impose chosen long bias:
+        # long leg +2, short leg -1 -> net +1
         for date in shifted_weights.loc[zero_rows].index:
 
             row = shifted_weights.loc[date]
@@ -251,19 +347,132 @@ def compute_portfolio_returns(
 
             normalized_row = row.copy().astype(float)
 
-            normalized_row[row > 0] = 2 * row[row > 0] / positive_sum
-            normalized_row[row < 0] = row[row < 0] / positive_sum
+            normalized_row[row > 0] = (
+                2 * row[row > 0] / positive_sum
+            )
+
+            normalized_row[row < 0] = (
+                row[row < 0] / positive_sum
+            )
 
             normalized_weights.loc[date] = normalized_row
 
     else:
-        raise ValueError("normalization must be either 'gross' or 'net'.")
+        raise ValueError(
+            "normalization must be either 'gross' or 'net'."
+        )
 
-    portfolio_returns = (normalized_weights * returns).sum(axis=1, min_count=1)
+    # ------------------------------------------------------------
+    # Gross portfolio return
+    # ------------------------------------------------------------
+
+    portfolio_returns = (
+        normalized_weights * returns
+    ).sum(
+        axis=1,
+        min_count=1,
+    )
+
+    # ------------------------------------------------------------
+    # Transaction costs
+    # ------------------------------------------------------------
+
+    if transaction_cost > 0:
+
+        if turnover_method == "simple":
+
+            # At return date T+1:
+            #
+            # normalized_weights[T+1]     = target w_T
+            # normalized_weights[T]       = target w_{T-1}
+            #
+            # Therefore diff at T+1 gives:
+            #
+            #     w_T - w_{T-1}
+            #
+            # which is exactly the rebalance performed at end of T.
+
+            weight_changes = normalized_weights.diff()
+
+            turnover = (
+                0.5
+                * weight_changes.abs().sum(
+                    axis=1,
+                    min_count=1,
+                )
+            )
+
+        elif turnover_method == "drifted":
+
+            # At return date T+1:
+            #
+            # previous_target_weights
+            #     = w_{T-1}
+            #
+            # previous_period_returns
+            #     = r_T
+            #
+            # These are used to calculate the portfolio weights
+            # immediately before the rebalance at the end of T.
+
+            previous_target_weights = (
+                normalized_weights.shift(1)
+            )
+
+            previous_period_returns = returns.shift(1)
+
+            previous_portfolio_return = (
+                previous_target_weights
+                * previous_period_returns
+            ).sum(
+                axis=1,
+                min_count=1,
+            )
+
+            denominator = (
+                1.0 + previous_portfolio_return
+            ).replace(0, np.nan)
+
+            drifted_previous_weights = (
+                previous_target_weights
+                * (1.0 + previous_period_returns)
+            ).div(
+                denominator,
+                axis=0,
+            )
+
+            weight_changes = (
+                normalized_weights
+                - drifted_previous_weights
+            )
+
+            turnover = (
+                0.5
+                * weight_changes.abs().sum(
+                    axis=1,
+                    min_count=1,
+                )
+            )
+
+        # No previous portfolio exists for the first observation.
+        # Do not charge an initial establishment cost.
+        if len(turnover) > 0:
+            turnover.iloc[0] = 0.0
+
+        # transaction_cost is the ROUND-TRIP cost.
+        transaction_cost_series = (
+            transaction_cost * turnover
+        )
+
+        portfolio_returns = (
+            portfolio_returns
+            - transaction_cost_series
+        )
 
     portfolio_returns.name = "Portfolio_Return"
 
     return portfolio_returns
+
 
 
 def timing_success_analysis(
@@ -271,7 +480,9 @@ def timing_success_analysis(
     ff6_df,
     start_date,
     factor_cols=None,
-    normalization="gross"
+    normalization="gross",
+    transaction_cost=None,
+    turnover_method="simple",
 ):
     """
     Timing success/failure and performance comparison versus
@@ -321,6 +532,13 @@ def timing_success_analysis(
         - portfolio > benchmark
         - portfolio = benchmark
         - benchmark > portfolio
+
+    transaction_cost : float or None, default None
+        Round-trip transaction cost expressed as a decimal.
+        None means zero transaction costs.
+
+    turnover_method : {"simple", "drifted"}, default "simple"
+        Method used to calculate portfolio turnover for transaction costs.
     """
 
     if factor_cols is None:
@@ -337,9 +555,10 @@ def timing_success_analysis(
         weights_df=weights_df,
         ff6_df=ff6,
         factor_cols=factor_cols,
-        normalization=normalization
-    )
-
+        normalization=normalization,
+        transaction_cost=transaction_cost,
+        turnover_method=turnover_method,
+    )    
     # Long-only equal-weighted benchmark
     return_B = ff6[factor_cols].mean(axis=1)
     return_B.name = "return_B"
@@ -474,6 +693,8 @@ def _evaluate_summary_case_percentile(
     economic_variables_df,
     start_date,
     normalization,
+    transaction_cost,
+    turnover_method,
 ):
     """
     Evaluate one independent factor-case and percentile specification.
@@ -495,6 +716,8 @@ def _evaluate_summary_case_percentile(
         start_date=start_date,
         factor_cols=factor_cols,
         normalization=normalization,
+        transaction_cost=transaction_cost,
+        turnover_method=turnover_method,
     )
 
     all_row = summary_df.loc["All"]
@@ -564,6 +787,8 @@ def compute_summary_by_percentile(
     n_jobs=1,
     verbose=0,
     backend="loky",
+    transaction_cost=None,
+    turnover_method="simple",
 ):
     """
     Compute the factor-timing summary over factor cases and percentiles.
@@ -631,6 +856,8 @@ def compute_summary_by_percentile(
             economic_variables_df,
             start_date,
             normalization,
+            transaction_cost,
+            turnover_method,
         )
         for case_name, columns in factor_cases.items()
         for percentile in percentiles

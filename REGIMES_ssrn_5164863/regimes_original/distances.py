@@ -19,65 +19,106 @@ import numpy as np
 import pandas as pd
 
 
+
 def distance_econ(
-    data_df: pd.DataFrame,
-    target_date: str | pd.Timestamp,
-) -> pd.DataFrame:
+    data,
+    T,
+    distance_metric="euclidean",
+):
     """
-    Compute historical Euclidean distances to one target economic state.
+    Compute distances between the economic state at T
+    and all strictly earlier economic states.
 
     Parameters
     ----------
-    data_df : pandas.DataFrame
+    data : pd.DataFrame
         Economic variables indexed by date.
-    target_date : str or pandas.Timestamp
-        Target month T.
+
+    T : datetime-like
+        Target date.
+
+    distance_metric : {"euclidean", "mahalanobis"}, default "euclidean"
+        Distance metric used to compare economic states.
 
     Returns
     -------
-    pandas.DataFrame
-        One-column DataFrame named ``distance`` indexed by historical dates
-        strictly earlier than T.
-
-    Raises
-    ------
-    ValueError
-        If T is absent after rows containing any missing values are removed.
-
-    Methodology
-    -----------
-    For each historical month M < T:
-
-    ``distance(M, T) = sqrt(sum_j (x_(M,j) - x_(T,j))^2)``
-
-    Notes
-    -----
-    This reproduces the notebook implementation exactly.
+    pd.DataFrame
+        Historical dates with column "distance".
     """
-    data = data_df.copy()
-    data.index = pd.to_datetime(data.index)
 
-    target_timestamp = pd.to_datetime(target_date)
+    if distance_metric not in {"euclidean", "mahalanobis"}:
+        raise ValueError(
+            "distance_metric must be 'euclidean' or 'mahalanobis'."
+        )
+
+    data = data.copy()
+    data.index = pd.to_datetime(data.index)
+    T = pd.to_datetime(T)
+
+    if T not in data.index:
+        raise ValueError(f"{T} not found in data index.")
 
     data = data.dropna(how="any")
 
-    if target_timestamp not in data.index:
-        raise ValueError(
-            f"{target_timestamp.date()} not found in dataframe "
-            "after dropping NaNs"
+    if T not in data.index:
+        return pd.DataFrame(columns=["distance"])
+
+    historical_data = data.loc[data.index < T]
+
+    if historical_data.empty:
+        return pd.DataFrame(columns=["distance"])
+
+    x_T = data.loc[T].to_numpy(dtype=float)
+    X_hist = historical_data.to_numpy(dtype=float)
+
+    # ----------------------------------------------------------
+    # Euclidean
+    # ----------------------------------------------------------
+    if distance_metric == "euclidean":
+
+        differences = X_hist - x_T
+
+        distances = np.sqrt(
+            np.sum(differences ** 2, axis=1)
         )
 
-    target_vector = data.loc[target_timestamp]
-    historical_data = data.loc[data.index < target_timestamp]
+    # ----------------------------------------------------------
+    # Mahalanobis
+    # ----------------------------------------------------------
+    else:
 
-    distances = (
-        ((historical_data - target_vector) ** 2)
-        .sum(axis=1) ** 0.5
-    )
+        if len(historical_data) < 2:
+            return pd.DataFrame(columns=["distance"])
+
+        covariance_matrix = np.cov(
+            X_hist,
+            rowvar=False,
+            ddof=1,
+        )
+
+        covariance_inverse = np.linalg.pinv(
+            covariance_matrix
+        )
+
+        differences = X_hist - x_T
+
+        squared_distances = np.einsum(
+            "ij,jk,ik->i",
+            differences,
+            covariance_inverse,
+            differences,
+        )
+
+        squared_distances = np.maximum(
+            squared_distances,
+            0.0,
+        )
+
+        distances = np.sqrt(squared_distances)
 
     return pd.DataFrame(
-        distances,
-        columns=["distance"],
+        {"distance": distances},
+        index=historical_data.index,
     )
 
 

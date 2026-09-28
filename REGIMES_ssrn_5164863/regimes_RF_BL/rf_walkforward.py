@@ -1,7 +1,7 @@
 """
 Random Forest walk-forward factor model pipeline.
 
-Canonical REGIMES v1.0.2 module: RF training, BL-style objective, monthly refit, strictly walk-forward empirical calibration, confidence-calibrated views, and parallelization safety fixes.
+Canonical REGIMES v1.0.3 module: RF training, BL-style objective, monthly refit, strictly walk-forward empirical calibration, confidence-calibrated views, and parallelization safety fixes.
 
 This module is the RandomForestRegressor analogue of the original tree pipeline.
 It imports unchanged utilities from tree_rf_common.py.
@@ -81,7 +81,8 @@ Quick usage examples
         calibration_target="sign_success", # also: da_centered, dp_bl, negative_abs_error
         n_bins=5,
         min_bin_obs=6,
-        confidence_transform="auto",
+        confidence_transform="auto",      # dp_bl -> zero-anchored tanh
+        confidence_transform_k=2.0,
         calibration_x="signed",
         calibration_min_history=24,
         calibration_window=None,
@@ -2873,6 +2874,7 @@ class EmpiricalCalibrationFunction:
         y_train,
         fitted_data,
         confidence_transform="auto",
+        confidence_transform_k=2.0,
         metadata=None,
     ):
         self.method = method
@@ -2881,6 +2883,7 @@ class EmpiricalCalibrationFunction:
         self.y_train = np.asarray(y_train, dtype=float)
         self.fitted_data = fitted_data or {}
         self.confidence_transform = confidence_transform
+        self.confidence_transform_k = float(confidence_transform_k)
         self.metadata = metadata or {}
 
     def __call__(self, x_value):
@@ -2961,9 +2964,11 @@ class EmpiricalCalibrationFunction:
                 directional accuracy minus 0.5.
 
             ``dp_bl`` / bl_directional_payoff
-                ``gamma = logistic(score)``. A zero expected directional
-                payoff maps to 0.5; positive payoff maps above 0.5 and negative
-                payoff below 0.5.
+                Use the zero-anchored smooth transform
+                ``gamma = max(0, tanh(k * score / 2))``. The default is
+                ``k=2``, so zero or negative expected directional payoff maps
+                to zero confidence, while positive payoff increases smoothly
+                toward one.
 
             ``negative_abs_error`` and ``negative_squared_error`` aliases
                 ``gamma = clip(exp(score), 0, 1)``. These targets are zero for
@@ -2990,6 +2995,12 @@ class EmpiricalCalibrationFunction:
         logistic
             ``gamma = 1 / (1 + exp(-score))``. This is centered at 0.5 when
             the score is zero.
+
+        zero_anchored_logistic / zero_anchored_tanh
+            ``gamma = max(0, tanh(k * score / 2))``. This is equivalent to
+            ``max(0, 2*logistic(k*score)-1)``. It maps zero and negative scores
+            to zero confidence and positive scores smoothly into ``(0, 1)``.
+            The steepness parameter ``k`` defaults to 2.
 
         exponential
             ``gamma = clip(exp(score), 0, 1)``. Intended for targets expressed
@@ -3018,6 +3029,16 @@ class EmpiricalCalibrationFunction:
             v = np.clip(values, -700.0, 700.0)
             return 1.0 / (1.0 + np.exp(-v))
 
+        def _zero_anchored_logistic(values):
+            # Equivalent to max(0, 2*logistic(k*score)-1), written as tanh
+            # for numerical stability. Zero and negative scores imply zero
+            # confidence; positive scores rise smoothly toward one.
+            k = float(self.confidence_transform_k)
+            if not np.isfinite(k) or k <= 0:
+                raise ValueError("confidence_transform_k must be a positive finite number.")
+            v = np.clip(0.5 * k * values, -350.0, 350.0)
+            return np.clip(np.maximum(0.0, np.tanh(v)), 0.0, 1.0)
+
         def _exponential(values):
             # Negative-loss targets should be <= 0. Positive spline overshoot is
             # conservatively capped at confidence one.
@@ -3029,7 +3050,7 @@ class EmpiricalCalibrationFunction:
             elif target in ("da_centered", "centered_da"):
                 gamma = np.clip(s + 0.5, 0.0, 1.0)
             elif target in ("dp_bl", "bl_directional_payoff"):
-                gamma = _logistic(s)
+                gamma = _zero_anchored_logistic(s)
             elif target in (
                 "negative_abs_error", "neg_abs_error", "minus_abs_error",
                 "negative_squared_error", "neg_squared_error", "minus_squared_error",
@@ -3047,6 +3068,11 @@ class EmpiricalCalibrationFunction:
             gamma = _minmax(s)
         elif transform == "logistic":
             gamma = _logistic(s)
+        elif transform in (
+            "zero_anchored_logistic", "zero-anchored-logistic",
+            "zero_anchored_tanh", "zero-anchored-tanh", "positive_tanh",
+        ):
+            gamma = _zero_anchored_logistic(s)
         elif transform in ("exponential", "exp"):
             gamma = _exponential(s)
         else:
@@ -3067,6 +3093,7 @@ class EmpiricalCalibrationFunction:
             "method": self.method,
             "calibration_target": self.calibration_target,
             "confidence_transform": self.confidence_transform,
+            "confidence_transform_k": self.confidence_transform_k,
             "n_obs": len(self.x_train),
         })
         return out
@@ -3170,6 +3197,7 @@ def _fit_empirical_calibration_from_dataframe(
     spline_smoothing,
     enforce_monotonic,
     confidence_transform,
+    confidence_transform_k,
     factor,
     metadata_extra=None,
 ):
@@ -3294,6 +3322,7 @@ def _fit_empirical_calibration_from_dataframe(
         "bandwidth": fitted_bandwidth,
         "spline_smoothing": spline_smoothing,
         "enforce_monotonic": enforce_monotonic,
+        "confidence_transform_k": float(confidence_transform_k),
     }
     metadata.update(dict(metadata_extra or {}))
 
@@ -3304,6 +3333,7 @@ def _fit_empirical_calibration_from_dataframe(
         y_train=y,
         fitted_data=fitted_data,
         confidence_transform=confidence_transform,
+        confidence_transform_k=confidence_transform_k,
         metadata=metadata,
     )
     return calibration_function
@@ -3322,6 +3352,7 @@ def fit_empirical_calibration_function(
     spline_smoothing=None,
     enforce_monotonic=False,
     confidence_transform="auto",
+    confidence_transform_k=2.0,
     factor=None,
     calibration_x="signed",
 ):
@@ -3380,7 +3411,13 @@ def fit_empirical_calibration_function(
 
     confidence_transform : str
         Stored on the fitted object and applied later by
-        :meth:`EmpiricalCalibrationFunction.to_confidence`.
+        :meth:`EmpiricalCalibrationFunction.to_confidence`. Under ``auto``,
+        ``dp_bl`` uses the zero-anchored smooth mapping.
+
+    confidence_transform_k : float, default 2.0
+        Positive steepness parameter for ``zero_anchored_logistic`` /
+        ``zero_anchored_tanh``:
+        ``gamma = max(0, tanh(k * score / 2))``.
 
     Returns
     -------
@@ -3411,6 +3448,7 @@ def fit_empirical_calibration_function(
         spline_smoothing=spline_smoothing,
         enforce_monotonic=enforce_monotonic,
         confidence_transform=confidence_transform,
+        confidence_transform_k=confidence_transform_k,
         factor=factor,
     )
     return calibration_function, calibration_df
@@ -3432,6 +3470,7 @@ def fit_empirical_calibration_functions_by_factor(
     spline_smoothing=None,
     enforce_monotonic=False,
     confidence_transform="auto",
+    confidence_transform_k=2.0,
     calibration_x="signed",
     calibration_min_history=24,
     calibration_window=None,
@@ -3631,6 +3670,7 @@ def fit_empirical_calibration_functions_by_factor(
             "calibration_min_history": calibration_min_history,
             "calibration_window": calibration_window,
             "confidence_transform": confidence_transform,
+            "confidence_transform_k": float(confidence_transform_k),
         }
     }
     calibration_data = {}
@@ -3670,6 +3710,7 @@ def fit_empirical_calibration_functions_by_factor(
                 "calibration_target": calibration_target,
                 "calibration_x": calibration_x,
                 "confidence_transform": confidence_transform,
+                "confidence_transform_k": float(confidence_transform_k),
                 "calibration_min_history": calibration_min_history,
                 "calibration_window": calibration_window,
                 "n_training_obs": n_history,
@@ -3711,6 +3752,7 @@ def fit_empirical_calibration_functions_by_factor(
                     spline_smoothing=spline_smoothing,
                     enforce_monotonic=enforce_monotonic,
                     confidence_transform=confidence_transform,
+                    confidence_transform_k=confidence_transform_k,
                     factor=factor,
                     metadata_extra={
                         "prediction_date": prediction_date,
@@ -3799,7 +3841,8 @@ def compute_confidence_calibrated_views(
 
     - sign_success -> identity clip;
     - da_centered -> add 0.5 and clip;
-    - dp_bl -> logistic;
+    - dp_bl -> zero-anchored smooth transform
+      ``max(0, tanh(k*score/2))`` with default ``k=2``;
     - negative absolute/squared error -> exponential decay;
     - abs_realized_z -> min-max.
 
@@ -3928,6 +3971,7 @@ def compute_confidence_calibrated_views(
                 "calibration_method": None,
                 "calibration_target": None,
                 "confidence_transform": None,
+                "confidence_transform_k": np.nan,
                 "calibration_training_start": pd.NaT,
                 "calibration_training_end": pd.NaT,
                 "calibration_n_obs": np.nan,
@@ -3986,6 +4030,7 @@ def compute_confidence_calibrated_views(
                 "calibration_method": cal_fn.method,
                 "calibration_target": cal_fn.calibration_target,
                 "confidence_transform": cal_fn.confidence_transform,
+                "confidence_transform_k": cal_fn.confidence_transform_k,
                 "calibration_training_start": training_start,
                 "calibration_training_end": training_end,
                 "calibration_n_obs": cal_fn.metadata.get("n_training_obs", len(cal_fn.x_train)),

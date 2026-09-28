@@ -1799,6 +1799,438 @@ def run_equilibrium_portfolio_backtest(
 
 
     
+
+# -----------------------------------------------------------------------------
+# 9A. Monthly BL view-analysis table
+# -----------------------------------------------------------------------------
+
+def build_bl_view_analysis_table(
+    calibration: Mapping[str, Any],
+    bl_results: Mapping[str, Any],
+    view_names: Optional[Sequence[str]] = None,
+    start=None,
+    end=None,
+) -> pd.DataFrame:
+    r"""Organize existing REGIMES RF/calibration and BL outputs by month/view.
+
+    The function does not refit the Random Forest, recalibrate confidence, or
+    recompute the Black-Litterman posterior. It combines values already stored
+    in the output of :func:`prepare_bl_calibration` and
+    :func:`run_bl_portfolio_backtest`.
+
+    Relative views remain in view space. For example, for
+    ``HML_minus_CMA`` the reported prior and posterior equilibrium returns are
+
+    .. math::
+
+        P_j \Pi_t = \Pi_{HML,t} - \Pi_{CMA,t}
+
+    and
+
+    .. math::
+
+        P_j \mu^{BL}_{t+1}
+        = \mu^{BL}_{HML,t+1} - \mu^{BL}_{CMA,t+1}.
+
+    The relative view is not rotated back into separate FF-factor rows.
+
+    Parameters
+    ----------
+    calibration : mapping
+        Output from :func:`prepare_bl_calibration`. The function uses
+        ``view_returns``, ``raw_predictions``, ``calibrated_views``, ``gamma``,
+        and ``view_details``.
+    bl_results : mapping
+        Output from :func:`run_bl_portfolio_backtest`. The function uses
+        ``p_matrix``, ``asset_prior``, ``posterior_returns``, ``diagnostics``,
+        ``view_diagnostics_by_date``, and ``q_mode``.
+    view_names : sequence of str or None
+        Views to include. If omitted, ``calibration['view_names']`` is used;
+        if unavailable, all rows of ``bl_results['p_matrix']`` are used.
+    start, end : date-like or None
+        Optional prediction-month limits.
+
+    Returns
+    -------
+    pandas.DataFrame
+        One row per prediction month and view, indexed by ``date``. The index
+        is a monotonic ``DatetimeIndex`` and may contain duplicate dates because
+        each month has one row per view. Main columns are:
+
+        ``view_name``, ``view_type``, ``realized_return``,
+        ``predicted_return``, ``prior_equilibrium_return``,
+        ``posterior_equilibrium_return``, ``calibrated_view``, ``raw_view``,
+        ``realized_z``, ``predicted_z``, ``c_z_pred``, ``gamma_calibrated``,
+        ``gamma_used``, ``q_used``, ``q_mode``, and ``info_date``.
+
+    Timing convention
+    -----------------
+    The output index is prediction/realization month ``t+1``. The prior is
+    selected at the corresponding information month ``t`` using
+    ``bl_results['diagnostics']['info_date']``. Thus no future information is
+    introduced when prior returns are aligned with predictions and outcomes.
+
+    Notes
+    -----
+    ``predicted_z`` and ``realized_z`` are copied from the calibration details
+    produced by the RF module. Under the frozen REGIMES convention they are
+
+    .. math::
+
+        z_{pred,t+1} = (\hat r_{t+1} - \Pi_t) / \sigma_t,
+
+        z_{real,t+1} = (r_{t+1} - \Pi_t) / \sigma_t,
+
+    where ``Pi_t`` and ``sigma_t`` are estimated from realized returns using
+    information available through ``t``.
+
+    Examples
+    --------
+    Build the table from an existing kernel-calibration BL run::
+
+        bl_kernel_analysis_df = build_bl_view_analysis_table(
+            calibration=calibration,
+            bl_results=bl_kernel_results,
+            view_names=view_names,
+            start="2000-02-28",
+            end="2025-12-31",
+        )
+
+    Inspect one relative view over a date range::
+
+        hml_cma = (
+            bl_kernel_analysis_df
+            .loc["2009":"2011"]
+            .query("view_name == 'HML_minus_CMA'")
+        )
+    """
+
+    def _as_month_end_index(obj):
+        out = obj.copy()
+        out.index = pd.to_datetime(out.index).to_period("M").to_timestamp("M")
+        return out.sort_index()
+
+    def _first_existing(columns, candidates):
+        for candidate in candidates:
+            if candidate in columns:
+                return candidate
+        return None
+
+    def _wide_to_long(df, value_name):
+        # future_stack=True uses the pandas 2.1+ implementation and avoids the
+        # deprecation warning raised by the legacy stack implementation.
+        return (
+            df.rename_axis(index="date", columns="view_name")
+            .stack(future_stack=True)
+            .rename(value_name)
+            .reset_index()
+        )
+
+    def _standardize_view_df(df, selected_views, name):
+        if not isinstance(df, pd.DataFrame):
+            raise TypeError(f"{name} must be a pandas DataFrame.")
+        out = _as_month_end_index(df)
+        missing = [view for view in selected_views if view not in out.columns]
+        if missing:
+            raise KeyError(f"{name} is missing these views: {missing}")
+        return out.loc[:, selected_views].apply(pd.to_numeric, errors="coerce")
+
+    def _view_type(row, tolerance=1e-12):
+        n_nonzero = int((row.abs() > tolerance).sum())
+        if n_nonzero == 1:
+            return "absolute"
+        if n_nonzero > 1:
+            return "relative"
+        return "empty"
+
+    def _normalize_detail_frame(frame, view_name=None):
+        """Return date/view/z/score columns from one calibration detail frame."""
+        if isinstance(frame, pd.Series):
+            frame = frame.to_frame()
+        if not isinstance(frame, pd.DataFrame):
+            return pd.DataFrame()
+
+        temp = frame.copy()
+        if isinstance(temp.index, pd.MultiIndex) or temp.index.name is not None:
+            temp = temp.reset_index()
+        elif "date" not in temp.columns:
+            temp = temp.reset_index()
+
+        date_col = _first_existing(
+            temp.columns, ["date", "prediction_date", "month", "index"]
+        )
+        if date_col is None:
+            return pd.DataFrame()
+
+        if view_name is None:
+            view_col = _first_existing(
+                temp.columns, ["view_name", "factor", "asset", "view"]
+            )
+            if view_col is None:
+                return pd.DataFrame()
+            temp = temp.rename(columns={view_col: "view_name"})
+        else:
+            temp["view_name"] = view_name
+
+        temp = temp.rename(columns={date_col: "date"})
+        temp["date"] = (
+            pd.to_datetime(temp["date"]).dt.to_period("M").dt.to_timestamp("M")
+        )
+
+        z_real_col = _first_existing(
+            temp.columns, ["z_real", "realized_z", "z_realized"]
+        )
+        z_pred_col = _first_existing(
+            temp.columns, ["z_pred", "predicted_z", "z_prediction"]
+        )
+        score_col = _first_existing(
+            temp.columns,
+            [
+                "c_z_pred", "C_z_pred", "calibration_score", "score",
+                "c_z", "calibrated_score",
+            ],
+        )
+
+        temp["realized_z"] = (
+            pd.to_numeric(temp[z_real_col], errors="coerce")
+            if z_real_col is not None else np.nan
+        )
+        temp["predicted_z"] = (
+            pd.to_numeric(temp[z_pred_col], errors="coerce")
+            if z_pred_col is not None else np.nan
+        )
+        temp["c_z_pred"] = (
+            pd.to_numeric(temp[score_col], errors="coerce")
+            if score_col is not None else np.nan
+        )
+        return temp[["date", "view_name", "realized_z", "predicted_z", "c_z_pred"]]
+
+    def _details_to_long(details, selected_views):
+        columns = ["date", "view_name", "realized_z", "predicted_z", "c_z_pred"]
+        if details is None:
+            return pd.DataFrame(columns=columns)
+
+        if isinstance(details, Mapping):
+            pieces = [
+                _normalize_detail_frame(details[view], view)
+                for view in selected_views
+                if view in details
+            ]
+            pieces = [piece for piece in pieces if not piece.empty]
+            return pd.concat(pieces, ignore_index=True) if pieces else pd.DataFrame(columns=columns)
+
+        if isinstance(details, pd.DataFrame) and isinstance(details.columns, pd.MultiIndex):
+            pieces = []
+            level_0 = set(details.columns.get_level_values(0))
+            level_1 = set(details.columns.get_level_values(1))
+            for view in selected_views:
+                if view in level_0:
+                    piece = _normalize_detail_frame(details[view], view)
+                elif view in level_1:
+                    piece = _normalize_detail_frame(details.xs(view, axis=1, level=1), view)
+                else:
+                    continue
+                if not piece.empty:
+                    pieces.append(piece)
+            return pd.concat(pieces, ignore_index=True) if pieces else pd.DataFrame(columns=columns)
+
+        return _normalize_detail_frame(details)
+
+    def _used_inputs_to_long(view_diagnostics_by_date, selected_views):
+        columns = ["date", "view_name", "gamma_used", "q_used"]
+        if not isinstance(view_diagnostics_by_date, Mapping):
+            return pd.DataFrame(columns=columns)
+
+        pieces = []
+        for date, diagnostics in view_diagnostics_by_date.items():
+            if isinstance(diagnostics, pd.Series):
+                diagnostics = diagnostics.to_frame().T
+            if not isinstance(diagnostics, pd.DataFrame):
+                continue
+
+            temp = diagnostics.copy()
+            if "view_name" not in temp.columns:
+                temp = temp.reset_index().rename(columns={temp.index.name or "index": "view_name"})
+                if "view_name" not in temp.columns:
+                    temp = temp.rename(columns={temp.columns[0]: "view_name"})
+
+            gamma_col = _first_existing(
+                temp.columns,
+                ["gamma_used", "confidence_used", "confidence", "gamma", "view_confidence"],
+            )
+            q_col = _first_existing(
+                temp.columns, ["q_used", "q_view", "q_views", "Q", "view_used", "selected_view"]
+            )
+            temp["gamma_used"] = (
+                pd.to_numeric(temp[gamma_col], errors="coerce")
+                if gamma_col is not None else np.nan
+            )
+            temp["q_used"] = (
+                pd.to_numeric(temp[q_col], errors="coerce")
+                if q_col is not None else np.nan
+            )
+            temp["date"] = pd.Timestamp(date).to_period("M").to_timestamp("M")
+            temp = temp[temp["view_name"].isin(selected_views)]
+            pieces.append(temp[columns])
+
+        return pd.concat(pieces, ignore_index=True) if pieces else pd.DataFrame(columns=columns)
+
+    p_matrix = bl_results["p_matrix"].copy().astype(float)
+    if view_names is None:
+        view_names = calibration.get("view_names", list(p_matrix.index))
+    views = list(view_names)
+
+    missing_views = [view for view in views if view not in p_matrix.index]
+    if missing_views:
+        raise KeyError(
+            "The following views are missing from bl_results['p_matrix']: "
+            f"{missing_views}"
+        )
+    p_matrix = p_matrix.loc[views]
+    asset_names = list(p_matrix.columns)
+
+    realized_views = _standardize_view_df(
+        calibration["view_returns"], views, "calibration['view_returns']"
+    )
+    raw_predictions = _standardize_view_df(
+        calibration["raw_predictions"], views, "calibration['raw_predictions']"
+    )
+    calibrated_views = _standardize_view_df(
+        calibration["calibrated_views"], views, "calibration['calibrated_views']"
+    )
+    gamma_calibrated = _standardize_view_df(
+        calibration["gamma"], views, "calibration['gamma']"
+    )
+
+    posterior_asset = _as_month_end_index(bl_results["posterior_returns"])
+    missing_assets = [asset for asset in asset_names if asset not in posterior_asset.columns]
+    if missing_assets:
+        raise KeyError(
+            "bl_results['posterior_returns'] is missing these assets: "
+            f"{missing_assets}"
+        )
+    posterior_asset = posterior_asset.loc[:, asset_names].astype(float)
+    posterior_view = pd.DataFrame(
+        posterior_asset.to_numpy() @ p_matrix.to_numpy().T,
+        index=posterior_asset.index,
+        columns=views,
+    )
+
+    asset_prior = _as_month_end_index(bl_results["asset_prior"])
+    asset_prior = asset_prior.loc[:, asset_names].astype(float)
+
+    diagnostics = bl_results["diagnostics"].copy()
+    diagnostics.index = pd.to_datetime(diagnostics.index).to_period("M").to_timestamp("M")
+    if "info_date" not in diagnostics.columns:
+        raise KeyError("bl_results['diagnostics'] must contain 'info_date'.")
+    date_info = diagnostics[["info_date"]].dropna().copy()
+    date_info["info_date"] = (
+        pd.to_datetime(date_info["info_date"]).dt.to_period("M").dt.to_timestamp("M")
+    )
+
+    prior_rows = []
+    for prediction_date, info_row in date_info.iterrows():
+        info_date = info_row["info_date"]
+        if info_date not in asset_prior.index:
+            continue
+        prior_in_view_space = p_matrix @ asset_prior.loc[info_date, asset_names]
+        prior_in_view_space.name = prediction_date
+        prior_rows.append(prior_in_view_space)
+    prior_view = pd.DataFrame(prior_rows, columns=views).sort_index()
+    prior_view.index.name = "date"
+
+    parts = [
+        _wide_to_long(realized_views, "realized_return"),
+        _wide_to_long(raw_predictions, "predicted_return"),
+        _wide_to_long(prior_view, "prior_equilibrium_return"),
+        _wide_to_long(posterior_view, "posterior_equilibrium_return"),
+        _wide_to_long(calibrated_views, "calibrated_view"),
+        _wide_to_long(raw_predictions, "raw_view"),
+        _wide_to_long(gamma_calibrated, "gamma_calibrated"),
+    ]
+    table = parts[0]
+    for part in parts[1:]:
+        table = table.merge(
+            part, on=["date", "view_name"], how="outer", validate="one_to_one"
+        )
+
+    info_long = date_info.rename_axis("date").reset_index()
+    table = table.merge(info_long, on="date", how="left", validate="many_to_one")
+
+    calibration_details = _details_to_long(calibration.get("view_details"), views)
+    if not calibration_details.empty:
+        calibration_details = (
+            calibration_details
+            .sort_values(["date", "view_name"])
+            .drop_duplicates(["date", "view_name"], keep="last")
+        )
+        table = table.merge(
+            calibration_details,
+            on=["date", "view_name"],
+            how="left",
+            validate="one_to_one",
+        )
+    else:
+        table["realized_z"] = np.nan
+        table["predicted_z"] = np.nan
+        table["c_z_pred"] = np.nan
+
+    used_inputs = _used_inputs_to_long(
+        bl_results.get("view_diagnostics_by_date", {}), views
+    )
+    if not used_inputs.empty:
+        used_inputs = (
+            used_inputs
+            .sort_values(["date", "view_name"])
+            .drop_duplicates(["date", "view_name"], keep="last")
+        )
+        table = table.merge(
+            used_inputs,
+            on=["date", "view_name"],
+            how="left",
+            validate="one_to_one",
+        )
+    else:
+        table["gamma_used"] = np.nan
+        table["q_used"] = np.nan
+
+    q_mode = bl_results.get("q_mode")
+    if q_mode in {"raw", "calibrated"}:
+        table["gamma_used"] = table["gamma_used"].fillna(table["gamma_calibrated"])
+    if q_mode in {"raw", "raw_fixed_confidence"}:
+        table["q_used"] = table["q_used"].fillna(table["raw_view"])
+    elif q_mode in {"calibrated", "calibrated_q_unit_confidence"}:
+        table["q_used"] = table["q_used"].fillna(table["calibrated_view"])
+
+    table["q_mode"] = q_mode
+    table["view_type"] = table["view_name"].map(p_matrix.apply(_view_type, axis=1))
+
+    if start is not None:
+        start_date = pd.Timestamp(start).to_period("M").to_timestamp("M")
+        table = table[table["date"] >= start_date]
+    if end is not None:
+        end_date = pd.Timestamp(end).to_period("M").to_timestamp("M")
+        table = table[table["date"] <= end_date]
+
+    final_columns = [
+        "date", "info_date", "view_name", "view_type",
+        "realized_return", "predicted_return",
+        "prior_equilibrium_return", "posterior_equilibrium_return",
+        "calibrated_view", "raw_view", "realized_z", "predicted_z",
+        "c_z_pred", "gamma_calibrated", "gamma_used", "q_used", "q_mode",
+    ]
+    for column in final_columns:
+        if column not in table.columns:
+            table[column] = np.nan
+
+    table = (
+        table.loc[:, final_columns]
+        .sort_values(["date", "view_name"])
+        .set_index("date")
+    )
+    table.index.name = "date"
+    return table
+
 # -----------------------------------------------------------------------------
 # 10. Portfolio comparison
 # -----------------------------------------------------------------------------
