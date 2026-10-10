@@ -188,29 +188,39 @@ def _coerce_metric_name_gen(name):
         "r2": "r2",
         "mse": "mse",
         "rmse": "rmse",
+
         "ic_z": "ic_z",
         "z_ic": "ic_z",
         "abs_ic_z": "abs_ic_z",
         "abs_z_ic": "abs_ic_z",
+
+        "r2_z": "r2_z",
+        "z_r2": "r2_z",
+
         "da": "da",
         "directional_accuracy": "da",
         "da_centered": "da_centered",
         "centered_da": "da_centered",
+
         "dp_bl": "dp_bl",
         "dp^{bl}": "dp_bl",
         "bl_directional_payoff": "dp_bl",
+
         "mse_z": "mse_z",
         "z_mse": "mse_z",
         "rmse_z": "rmse_z",
         "z_rmse": "rmse_z",
     }
+
     key = str(name).strip().lower()
+
     if key not in aliases:
         raise ValueError(
             f"Unknown objective/metric '{name}'. Supported metrics are: "
-            "ic, abs_ic, r2, mse, rmse, ic_z, abs_ic_z, da, "
-            "da_centered, dp_bl, mse_z, rmse_z."
+            "ic, abs_ic, r2, mse, rmse, ic_z, abs_ic_z, r2_z, "
+            "da, da_centered, dp_bl, mse_z, rmse_z."
         )
+
     return aliases[key]
 
 
@@ -1209,68 +1219,265 @@ def compute_rf_forecast_metrics_gen(
     """
     Compute raw and equilibrium-relative RF evaluation metrics.
 
-    Raw metrics:
-        mse, rmse, r2, ic
+    Raw metrics
+    -----------
+    mse
+        Mean squared error in raw-return space.
 
-    BL/equilibrium-relative metrics:
-        ic_z, da, da_centered, dp_bl, mse_z, rmse_z
+    rmse
+        Root mean squared error in raw-return space.
 
-    If pi/sigma are not provided, z-based metrics are returned as NaN.
+    r2
+        Conventional coefficient of determination in raw-return space:
+
+            R2 = 1 - sum((r_real - r_pred)^2)
+                     / sum((r_real - mean(r_real))^2)
+
+    ic
+        Pearson correlation between predicted and realized raw returns.
+
+
+    BL / equilibrium-relative metrics
+    ---------------------------------
+    ic_z
+        Pearson correlation between predicted and realized equilibrium-relative
+        z-scores.
+
+    abs_ic_z
+        Absolute value of ic_z.
+
+    r2_z
+        Coefficient of determination in equilibrium-relative z-space:
+
+            R2_z =
+                1
+                - sum((z_real - z_pred)^2)
+                  / sum((z_real - mean(z_real))^2)
+
+        This uses the same definition as the pooled BL forecast-evaluation
+        diagnostics elsewhere in the generalized REGIMES pipeline.
+
+        R2_z = 1 indicates perfect prediction.
+
+        R2_z = 0 indicates prediction error equal to that obtained from using
+        the sample mean of z_real as the constant benchmark over the evaluation
+        window.
+
+        R2_z may be negative and is unbounded below.
+
+    da
+        Directional accuracy in z-space.
+
+    da_centered
+        Directional accuracy minus 0.5:
+
+            DA_centered = DA - 0.5
+
+    dp_bl
+        Black-Litterman directional payoff:
+
+            DP_BL = mean(sign(z_pred) * z_real)
+
+    mse_z
+        Mean squared error between z_real and z_pred.
+
+    rmse_z
+        Root mean squared error between z_real and z_pred.
+
+
+    Notes
+    -----
+    If pi or sigma are not provided, all z-based metrics are returned as NaN.
     """
+
     pred = pd.Series(y_pred, dtype=float).dropna()
     real = pd.Series(y_real, dtype=float)
+
     idx = pred.index.intersection(real.dropna().index)
+
     pred = pred.loc[idx]
     real = real.loc[idx]
 
     out = {}
+
     n = len(idx)
     out[prefix + "n"] = n
 
+    # ---------------------------------------------------------
+    # No observations
+    # ---------------------------------------------------------
+
     if n == 0:
-        raw_names = ["mse", "rmse", "r2", "ic"]
-        z_names = ["ic_z", "abs_ic_z", "da", "da_centered", "dp_bl", "mse_z", "rmse_z"]
+
+        raw_names = [
+            "mse",
+            "rmse",
+            "r2",
+            "ic",
+        ]
+
+        z_names = [
+            "ic_z",
+            "abs_ic_z",
+            "r2_z",
+            "da",
+            "da_centered",
+            "dp_bl",
+            "mse_z",
+            "rmse_z",
+        ]
+
         for name in raw_names + z_names:
             out[prefix + name] = np.nan
+
         return out
 
+    # ---------------------------------------------------------
+    # Raw-return metrics
+    # ---------------------------------------------------------
+
     mse = mean_squared_error(real, pred)
+
     out[prefix + "mse"] = mse
     out[prefix + "rmse"] = float(np.sqrt(mse))
-    out[prefix + "r2"] = r2_score(real, pred) if n >= 2 else np.nan
-    out[prefix + "ic"] = _safe_corr_gen(pred, real)
+
+    out[prefix + "r2"] = (
+        r2_score(real, pred)
+        if n >= 2
+        else np.nan
+    )
+
+    out[prefix + "ic"] = _safe_corr_gen(
+        pred,
+        real,
+    )
+
+    # ---------------------------------------------------------
+    # Construct equilibrium-relative z-scores
+    # ---------------------------------------------------------
 
     if pi is None or sigma is None:
+
         z_df = pd.DataFrame()
+
     else:
-        z_df = compute_prediction_z_scores_gen(pred, real, pi, sigma)
+
+        z_df = compute_prediction_z_scores_gen(
+            pred,
+            real,
+            pi,
+            sigma,
+        )
+
+    # ---------------------------------------------------------
+    # Missing z-score information
+    # ---------------------------------------------------------
 
     if z_df.empty:
+
         out[prefix + "ic_z"] = np.nan
         out[prefix + "abs_ic_z"] = np.nan
+        out[prefix + "r2_z"] = np.nan
         out[prefix + "da"] = np.nan
         out[prefix + "da_centered"] = np.nan
         out[prefix + "dp_bl"] = np.nan
         out[prefix + "mse_z"] = np.nan
         out[prefix + "rmse_z"] = np.nan
+
+    # ---------------------------------------------------------
+    # z-space metrics
+    # ---------------------------------------------------------
+
     else:
+
         z_pred = z_df["z_pred"]
         z_real = z_df["z_real"]
-        ic_z = _safe_corr_gen(z_pred, z_real)
-        signs_valid = z_pred.notna() & z_real.notna() & (z_pred != 0) & (z_real != 0)
+
+        # Information coefficient in z-space.
+        ic_z = _safe_corr_gen(
+            z_pred,
+            z_real,
+        )
+
+        # Conventional R2 in z-space.
+        r2_z = (
+            r2_score(z_real, z_pred)
+            if len(z_df) >= 2
+            else np.nan
+        )
+
+        # Directional accuracy.
+        signs_valid = (
+            z_pred.notna()
+            & z_real.notna()
+            & (z_pred != 0)
+            & (z_real != 0)
+        )
+
         if signs_valid.sum() == 0:
+
             da = np.nan
+
         else:
-            da = float((np.sign(z_pred[signs_valid]) == np.sign(z_real[signs_valid])).mean())
-        dp_bl = float((np.sign(z_pred) * z_real).dropna().mean()) if len(z_df) else np.nan
-        mse_z = mean_squared_error(z_real, z_pred) if len(z_df) else np.nan
+
+            da = float(
+                (
+                    np.sign(z_pred[signs_valid])
+                    == np.sign(z_real[signs_valid])
+                ).mean()
+            )
+
+        # BL directional payoff.
+        dp_bl = (
+            float(
+                (
+                    np.sign(z_pred)
+                    * z_real
+                )
+                .dropna()
+                .mean()
+            )
+            if len(z_df)
+            else np.nan
+        )
+
+        # Squared-error metrics in z-space.
+        mse_z = (
+            mean_squared_error(
+                z_real,
+                z_pred,
+            )
+            if len(z_df)
+            else np.nan
+        )
+
         out[prefix + "ic_z"] = ic_z
-        out[prefix + "abs_ic_z"] = abs(ic_z) if pd.notna(ic_z) else np.nan
+
+        out[prefix + "abs_ic_z"] = (
+            abs(ic_z)
+            if pd.notna(ic_z)
+            else np.nan
+        )
+
+        out[prefix + "r2_z"] = r2_z
+
         out[prefix + "da"] = da
-        out[prefix + "da_centered"] = da - 0.5 if pd.notna(da) else np.nan
+
+        out[prefix + "da_centered"] = (
+            da - 0.5
+            if pd.notna(da)
+            else np.nan
+        )
+
         out[prefix + "dp_bl"] = dp_bl
+
         out[prefix + "mse_z"] = mse_z
-        out[prefix + "rmse_z"] = float(np.sqrt(mse_z)) if pd.notna(mse_z) else np.nan
+
+        out[prefix + "rmse_z"] = (
+            float(np.sqrt(mse_z))
+            if pd.notna(mse_z)
+            else np.nan
+        )
 
     return out
 
@@ -2024,13 +2231,13 @@ def rolling_random_forest_ic_grid_search_gen(
     Existing calls with objective='mse', 'ic', 'abs_ic', or 'r2' continue to
     work. New BL-style objectives can be requested by passing a list, e.g.:
 
-        objective=['ic_z', 'da_centered', 'dp_bl']
+        objective=["ic_z","da_centered","dp_bl","r2_z"]
         objective_simplex_n=4
 
     This creates all non-negative coefficient combinations on the simplex
     using step 1/n and evaluates:
 
-        J = a*IC_z + b*DA_centered + c*DP_BL
+        J = a*IC_z + b*DA_centered + c*DP_BL + d*R2_z
 
     Parameter scan parallelization
     ------------------------------
@@ -2187,7 +2394,22 @@ def rolling_random_forest_ic_grid_search_gen(
                     base["mean_weight"] = metrics.get("mean_weight", np.nan)
                     base["mean_return_weight"] = metrics.get("mean_return_weight", np.nan)
                 else:
-                    for m in ["test_n", "test_mse", "test_rmse", "test_r2", "test_ic", "test_ic_z", "test_abs_ic_z", "test_da", "test_da_centered", "test_dp_bl", "test_mse_z", "test_rmse_z"]:
+                   
+                    for m in [
+                        "test_n",
+                        "test_mse",
+                        "test_rmse",
+                        "test_r2",
+                        "test_ic",
+                        "test_ic_z",
+                        "test_abs_ic_z",
+                        "test_r2_z",
+                        "test_da",
+                        "test_da_centered",
+                        "test_dp_bl",
+                        "test_mse_z",
+                        "test_rmse_z",
+                    ]:
                         base[m] = np.nan
 
                 for obj_i, obj_weights in enumerate(objective_grid):

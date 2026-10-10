@@ -254,27 +254,50 @@ Example 8: Compare and graph portfolios
         }
     )
 
+
 Confidence and Q specifications
 -------------------------------
+
 ``q_mode='raw'``
     Q is the raw RF prediction. Empirical walk-forward gamma enters only
-    through Idzorek Omega. Confidence enters once.
+    through Idzorek Omega. Confidence therefore affects Omega but does not
+    shrink Q.
 
 ``q_mode='raw_fixed_confidence'``
-    Q is the raw RF prediction and Idzorek Omega uses a fixed confidence rather
-    than empirical gamma. With ``fixed_confidence=0.5``, this reproduces the
-    original diagonal He-Litterman uncertainty scale under the shortcut
-    mapping. Because this mode does not require gamma or calibrated views, it
-    can retain the initial months before empirical calibration becomes
-    available.
+    Q is the raw RF prediction and Idzorek Omega uses a user-specified
+    fixed confidence rather than empirical gamma. Because this mode does
+    not require empirical gamma or calibrated views, it can retain the
+    initial months before empirical calibration becomes available.
+
+    Under the Walters/Idzorek shortcut,
+
+        Omega_k = tau * ((1 - c_k) / c_k) * (P_k Sigma P_k')
+
+    so ``fixed_confidence=0.5`` gives
+
+        Omega_k = tau * (P_k Sigma P_k')
+
+    which reproduces the original diagonal He-Litterman uncertainty scale.
 
 ``q_mode='calibrated'``
-    Q is first shrunk toward equilibrium by gamma, and gamma is also used in
-    Idzorek Omega. This is a deliberately conservative double-shrinkage case.
+    Q is first shrunk toward equilibrium using the empirical calibrated
+    confidence gamma, and the same empirical gamma is also used in
+    Idzorek Omega. This is the deliberately conservative double-shrinkage
+    specification: calibration affects both Q and Omega.
 
-``q_mode='calibrated_q_unit_confidence'``
-    Q is the confidence-calibrated view and Idzorek confidence is set close to
-    one. This isolates Q shrinkage from Omega shrinkage.
+``q_mode='calibrated_q_fixed_confidence'``
+    Q is the confidence-calibrated (shrunk) view, while Idzorek Omega uses
+    a user-specified fixed confidence rather than the empirical gamma.
+    This separates calibration of the view level Q from the confidence
+    assigned to that view through Omega.
+
+    ``fixed_confidence=0.5`` reproduces the diagonal He-Litterman Omega
+    scale while retaining the calibrated Q.
+
+    ``fixed_confidence=1.0`` represents effectively unit confidence in
+    the calibrated Q. Numerically, the Idzorek helper clips confidence
+    below one, so Omega becomes very small rather than exactly zero and
+    the posterior view approaches the calibrated Q.
 
 Section map
 -----------
@@ -299,6 +322,8 @@ from typing import Any, Callable, Mapping, Optional, Sequence, Tuple, Union
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
+import plotly.graph_objects as go
+from plotly.subplots import make_subplots
 
 
 
@@ -957,19 +982,40 @@ def build_bl_view_inputs(
         Progressive Sigma_t indexed by information month.
     tau : float
         Black-Litterman prior scaling parameter.
+
     q_mode : {'raw', 'raw_fixed_confidence', 'calibrated',
-               'calibrated_q_unit_confidence'}
-        ``raw`` uses the raw RF forecast as Q and walk-forward empirical gamma
-        in Idzorek Omega. ``raw_fixed_confidence`` uses the raw RF forecast and
-        a user-specified fixed confidence, so no empirical gamma or calibrated
-        view is required. ``calibrated`` uses the confidence-shrunk Q and gamma
-        in Omega. ``calibrated_q_unit_confidence`` uses the calibrated Q and
-        sets Idzorek confidence close to one.
+              'calibrated_q_fixed_confidence'}
+        Controls how the view Q and view uncertainty Omega are constructed.
+
+        ``raw`` uses the raw RF forecast as Q and empirical walk-forward
+        gamma in Idzorek Omega.
+
+        ``raw_fixed_confidence`` uses the raw RF forecast as Q and a
+        user-specified fixed confidence in Idzorek Omega.
+
+        ``calibrated`` uses the confidence-calibrated (shrunk) Q and also
+        uses empirical gamma in Idzorek Omega. This is the double-shrinkage
+        specification.
+
+        ``calibrated_q_fixed_confidence`` uses the confidence-calibrated
+        (shrunk) Q but uses a user-specified fixed confidence in Idzorek
+        Omega. This separates Q calibration from Omega confidence.
+
     fixed_confidence : float, mapping, or pandas.Series
-        Confidence used only when ``q_mode='raw_fixed_confidence'``. A scalar
-        applies to every view; a mapping/Series may specify view-specific
-        values. ``fixed_confidence=0.5`` reproduces the original diagonal
+        Used for ``q_mode='raw_fixed_confidence'`` and
+        ``q_mode='calibrated_q_fixed_confidence'``.
+    
+        A scalar applies to every view; a mapping or Series may specify
+        view-specific values.
+    
+        Values must lie in (0, 1]. The Idzorek helper clips exact unit
+        confidence slightly below one for numerical stability.
+    
+        ``fixed_confidence=0.5`` reproduces the original diagonal
         He-Litterman uncertainty scale under the Walters/Idzorek shortcut.
+    
+        ``fixed_confidence=1.0`` represents effectively unit confidence,
+        producing an Omega close to zero.
 
     Returns
     -------
@@ -1011,8 +1057,9 @@ def build_bl_view_inputs(
                 raise ValueError(
                     "fixed_confidence is missing values for views: " + str(missing)
                 )
-        if ((c_t <= 0) | (c_t >= 1)).any():
-            raise ValueError("fixed_confidence values must lie strictly between 0 and 1.")
+
+        if ((c_t <= 0) | (c_t > 1)).any():
+            raise ValueError("fixed_confidence values must lie in (0, 1].")
 
     elif q_mode == "calibrated":
         calibrated = _month_end(calibration_bundle["calibrated_views"])
@@ -1020,16 +1067,41 @@ def build_bl_view_inputs(
         q_t = calibrated.loc[pred_date, list(view_names)].astype(float)
         c_t = gamma.loc[pred_date, list(view_names)].astype(float)
 
-    elif q_mode == "calibrated_q_unit_confidence":
+
+    elif q_mode == "calibrated_q_fixed_confidence":
         calibrated = _month_end(calibration_bundle["calibrated_views"])
         q_t = calibrated.loc[pred_date, list(view_names)].astype(float)
-        c_t = pd.Series(1 - 1e-6, index=view_names, dtype=float)
+    
+        if np.isscalar(fixed_confidence):
+            c_t = pd.Series(
+                float(fixed_confidence),
+                index=view_names,
+                dtype=float,
+            )
+        else:
+            c_t = (
+                pd.Series(fixed_confidence, dtype=float)
+                .reindex(view_names)
+            )
+    
+            if c_t.isna().any():
+                missing = list(c_t.index[c_t.isna()])
+                raise ValueError(
+                    "fixed_confidence is missing values for views: "
+                    + str(missing)
+                )
+    
+        if ((c_t <= 0) | (c_t > 1)).any():
+            raise ValueError(
+                "fixed_confidence values must lie in (0, 1]."
+            )
 
     else:
         raise ValueError(
             "q_mode must be 'raw', 'raw_fixed_confidence', 'calibrated', "
-            "or 'calibrated_q_unit_confidence'."
+            "or 'calibrated_q_fixed_confidence'."
         )
+    
 
     omega_t = idzorek_omega(sigma_t, p_matrix, c_t, tau)
     view_prior = p_matrix @ pi_t
@@ -1323,7 +1395,13 @@ def run_bl_portfolio_backtest_gen(
         Raw-Q baseline, raw-Q fixed-confidence benchmark, or one of the
         calibrated-Q alternatives.
     fixed_confidence : float, mapping, or pandas.Series
-        Used only for ``q_mode='raw_fixed_confidence'``.
+        Used for ``q_mode='raw_fixed_confidence'`` and
+        ``q_mode='calibrated_q_fixed_confidence'``.
+    
+        ``fixed_confidence=0.5`` corresponds to the diagonal
+        He-Litterman Omega scale. ``fixed_confidence=1.0`` represents
+        effectively unit view confidence; the Idzorek helper clips it
+        slightly below one for numerical stability.
     optimizer_objective : str
         Objective passed to :func:`optimize_bl_posterior`.
     risk_aversion, risk_free_rate : float
@@ -1394,7 +1472,7 @@ def run_bl_portfolio_backtest_gen(
             .index
         )
         dates = dates.intersection(valid_gamma_dates)
-    elif q_mode in ("calibrated", "calibrated_q_unit_confidence"):
+    elif q_mode in ("calibrated", "calibrated_q_fixed_confidence"):
         valid_calibrated_dates = (
             _month_end(calibration_bundle["calibrated_views"])
             .reindex(columns=view_names)
@@ -1413,7 +1491,7 @@ def run_bl_portfolio_backtest_gen(
     elif q_mode != "raw_fixed_confidence":
         raise ValueError(
             "q_mode must be 'raw', 'raw_fixed_confidence', 'calibrated', "
-            "or 'calibrated_q_unit_confidence'."
+            "or 'calibrated_q_fixed_confidence'."
         )
 
     if start is not None:
@@ -2171,7 +2249,7 @@ def build_bl_view_analysis_table(
         table["gamma_used"] = table["gamma_used"].fillna(table["gamma_calibrated"])
     if q_mode in {"raw", "raw_fixed_confidence"}:
         table["q_used"] = table["q_used"].fillna(table["raw_view"])
-    elif q_mode in {"calibrated", "calibrated_q_unit_confidence"}:
+    elif q_mode in {"calibrated", "calibrated_q_fixed_confidence"}:
         table["q_used"] = table["q_used"].fillna(table["calibrated_view"])
 
     table["q_mode"] = q_mode
@@ -2567,3 +2645,1032 @@ def plot_metric_comparison(comparison_df, metrics=None, title="Portfolio metric 
     ax.set_title(title); ax.set_xlabel("Metric"); ax.set_ylabel("Value")
     ax.axhline(0, linewidth=1); ax.tick_params(axis="x", rotation=45)
     fig.tight_layout(); return fig, ax
+
+
+def plot_calibration_diagnostics_interactive(
+    calibration_bundle,
+    date,
+    start=None,
+    factors=None,
+    n_cols=2,
+    show_identity_line=True,
+    show_zero_lines=True,
+    show_r2=True,
+    z_grid_points=300,
+    width=1250,
+    row_height=380,
+):
+    """
+    Interactive diagnostic plot of date-specific calibration functions C_T(z)
+    and historical realized z-scores.
+
+    For a requested prediction date T and each factor/view, plot:
+
+        LEFT y-axis
+        -----------
+        The EXISTING date-specific calibration function
+
+            C_T(z_pred)
+
+        retrieved directly from
+
+            calibration_bundle["calibration_functions"][factor][T]
+
+        RIGHT y-axis
+        ------------
+        Historical observations
+
+            z_real,t vs z_pred,t
+
+        for
+
+            start <= t < T
+
+        when start is provided, otherwise for all t < T.
+
+        Optional 45-degree line:
+
+            z_real = z_pred
+
+        R^2 diagnostic
+        --------------
+        For the same historical observations used in the scatter:
+
+                         sum_t (z_real,t - z_pred,t)^2
+            R_z^2 = 1 - -------------------------------
+                         sum_t (z_real,t - mean(z_real))^2
+
+        This is a forecast R^2, NOT squared correlation.
+        It may therefore be negative.
+
+    Important interpretation
+    ------------------------
+    This is a diagnostic plot, not a reconstruction of the historical
+    walk-forward decisions.
+
+    At historical date t, the model used C_t(z), not C_T(z).
+
+    The plot intentionally asks:
+
+        "Given the calibration function that exists at date T,
+         how does its shape compare with the historical
+         z_pred / z_real observations over the selected evaluation period?"
+
+    No calibration function is refitted by this plotting routine.
+
+    Parameters
+    ----------
+    calibration_bundle : Mapping
+        Full output of prepare_bl_calibration_gen(...).
+
+    date : date-like
+        Prediction month T whose stored calibration function should
+        be displayed. Normalized to month-end.
+
+    start : date-like or None, default None
+        Optional inclusive lower bound for the historical diagnostic sample.
+
+        Historical observations satisfy:
+
+            start <= t < date
+
+        If None, all available observations before `date` are used.
+
+        To compare R_z^2 directly with pooled_bl_forecast_evaluation_gen,
+        use the same `start` in both functions and set the pooled evaluation
+        end date to the month immediately before `date`.
+
+    factors : sequence of str or None
+        Factors/views to plot.
+
+        If None, uses calibration_bundle["view_names"] when present.
+        Otherwise uses all keys in calibration_functions except
+        "__metadata__".
+
+    n_cols : int, default 2
+        Number of subplot columns.
+
+    show_identity_line : bool, default True
+        Plot z_real = z_pred on the RIGHT y-axis.
+
+    show_zero_lines : bool, default True
+        Plot C(z)=0 and z_pred=0 reference lines.
+
+    show_r2 : bool, default True
+        Show forecast R_z^2 and N in each subplot.
+
+    z_grid_points : int, default 300
+        Number of points used to evaluate C_T(z).
+
+    width : int, default 1250
+        Figure width.
+
+    row_height : int, default 380
+        Figure height per subplot row.
+
+    Returns
+    -------
+    plotly.graph_objects.Figure
+
+    Notes
+    -----
+    This version is intended primarily for
+
+        calibration_target="dp_bl"
+        calibration_x="signed"
+
+    because C(z) is plotted against signed z_pred.
+
+    With calibration_x="absolute", the calibration function is C(|z_pred|)
+    and requires a different diagnostic representation.
+    """
+
+    try:
+        import plotly.graph_objects as go
+        from plotly.subplots import make_subplots
+    except ImportError as exc:
+        raise ImportError(
+            "Interactive calibration diagnostics require plotly."
+        ) from exc
+
+    # =========================================================
+    # Validate calibration bundle
+    # =========================================================
+
+    if not isinstance(calibration_bundle, Mapping):
+        raise TypeError(
+            "calibration_bundle must be the dictionary returned by "
+            "prepare_bl_calibration_gen(...)."
+        )
+
+    required_keys = [
+        "calibration_functions",
+        "calibration_data",
+    ]
+
+    missing_keys = [
+        key
+        for key in required_keys
+        if key not in calibration_bundle
+    ]
+
+    if missing_keys:
+        raise KeyError(
+            "calibration_bundle is missing required keys: "
+            f"{missing_keys}"
+        )
+
+    calibration_functions = calibration_bundle[
+        "calibration_functions"
+    ]
+
+    calibration_data = calibration_bundle[
+        "calibration_data"
+    ]
+
+    # =========================================================
+    # Normalize dates
+    # =========================================================
+
+    plot_date = (
+        pd.Timestamp(date)
+        .to_period("M")
+        .to_timestamp("M")
+    )
+
+    if start is not None:
+        start_date = (
+            pd.Timestamp(start)
+            .to_period("M")
+            .to_timestamp("M")
+        )
+
+        if start_date >= plot_date:
+            raise ValueError(
+                "start must be earlier than date."
+            )
+
+    else:
+        start_date = None
+
+    # =========================================================
+    # Calibration metadata
+    # =========================================================
+
+    function_metadata = calibration_functions.get(
+        "__metadata__",
+        {},
+    )
+
+    bundle_target = calibration_bundle.get(
+        "calibration_target",
+        function_metadata.get("calibration_target"),
+    )
+
+    bundle_x = calibration_bundle.get(
+        "calibration_x",
+        function_metadata.get("calibration_x"),
+    )
+
+    bundle_method = calibration_bundle.get(
+        "calibration_method",
+        function_metadata.get("method"),
+    )
+
+    # ---------------------------------------------------------
+    # This diagnostic currently requires signed z_pred
+    # ---------------------------------------------------------
+
+    if (
+        bundle_x is not None
+        and str(bundle_x).lower() != "signed"
+    ):
+        raise ValueError(
+            "This diagnostic plots C(z_pred) against signed z_pred. "
+            f"The supplied calibration bundle uses "
+            f"calibration_x={bundle_x!r}. "
+            "For calibration_x='absolute', C is a function of "
+            "|z_pred| and requires a different plot."
+        )
+
+    # =========================================================
+    # Determine factors
+    # =========================================================
+
+    if factors is None:
+
+        if calibration_bundle.get("view_names") is not None:
+
+            factors = list(
+                calibration_bundle["view_names"]
+            )
+
+        else:
+
+            factors = [
+                key
+                for key in calibration_functions.keys()
+                if key != "__metadata__"
+            ]
+
+    else:
+
+        factors = list(factors)
+
+    if len(factors) == 0:
+        raise ValueError(
+            "No factors/views were selected."
+        )
+
+    missing_functions = [
+        factor
+        for factor in factors
+        if factor not in calibration_functions
+    ]
+
+    if missing_functions:
+        raise KeyError(
+            "Factors missing from calibration_functions: "
+            f"{missing_functions}"
+        )
+
+    missing_data = [
+        factor
+        for factor in factors
+        if factor not in calibration_data
+    ]
+
+    if missing_data:
+        raise KeyError(
+            "Factors missing from calibration_data: "
+            f"{missing_data}"
+        )
+
+    # =========================================================
+    # Create subplot grid
+    #
+    # Every active panel has:
+    #   primary y-axis   -> C(z)
+    #   secondary y-axis -> z_realized
+    # =========================================================
+
+    n_factors = len(factors)
+
+    n_rows = int(
+        np.ceil(n_factors / n_cols)
+    )
+
+    specs = []
+
+    for r in range(n_rows):
+
+        row_specs = []
+
+        for c in range(n_cols):
+
+            panel_number = r * n_cols + c
+
+            if panel_number < n_factors:
+                row_specs.append(
+                    {"secondary_y": True}
+                )
+            else:
+                row_specs.append(None)
+
+        specs.append(row_specs)
+
+    fig = make_subplots(
+        rows=n_rows,
+        cols=n_cols,
+        specs=specs,
+        subplot_titles=factors,
+        horizontal_spacing=0.10,
+        vertical_spacing=0.11,
+    )
+
+    # =========================================================
+    # Loop through factors
+    # =========================================================
+
+    for i, factor in enumerate(factors):
+
+        row = i // n_cols + 1
+        col = i % n_cols + 1
+
+        # =====================================================
+        # 1. Retrieve EXACT calibration function C_{factor,T}
+        # =====================================================
+
+        factor_functions = calibration_functions[
+            factor
+        ]
+
+        if not isinstance(
+            factor_functions,
+            Mapping,
+        ):
+            raise TypeError(
+                f"calibration_functions[{factor!r}] must be a "
+                "date -> calibration-function mapping."
+            )
+
+        # Normalize stored date keys.
+        date_key_map = {}
+
+        for key in factor_functions.keys():
+
+            try:
+
+                normalized_key = (
+                    pd.Timestamp(key)
+                    .to_period("M")
+                    .to_timestamp("M")
+                )
+
+                date_key_map[
+                    normalized_key
+                ] = key
+
+            except Exception:
+                continue
+
+        if plot_date not in date_key_map:
+
+            available_dates = sorted(
+                date_key_map.keys()
+            )
+
+            if available_dates:
+
+                range_message = (
+                    f"Available dates run from "
+                    f"{available_dates[0].date()} to "
+                    f"{available_dates[-1].date()}."
+                )
+
+            else:
+
+                range_message = (
+                    "No valid dated calibration functions were found."
+                )
+
+            raise KeyError(
+                f"No calibration-function entry for "
+                f"{factor!r} at {plot_date.date()}. "
+                + range_message
+            )
+
+        actual_key = date_key_map[
+            plot_date
+        ]
+
+        cal_fn = factor_functions[
+            actual_key
+        ]
+
+        if cal_fn is None:
+
+            raise ValueError(
+                f"Calibration function for {factor!r} at "
+                f"{plot_date.date()} is None. "
+                "This generally means insufficient calibration "
+                "history or a failed fit."
+            )
+
+        # =====================================================
+        # 2. Historical z_pred / z_real observations
+        # =====================================================
+
+        factor_data = calibration_data[
+            factor
+        ].copy()
+
+        factor_data.index = (
+            pd.to_datetime(
+                factor_data.index
+            )
+            .to_period("M")
+            .to_timestamp("M")
+        )
+
+        factor_data = (
+            factor_data
+            .sort_index()
+        )
+
+        required_columns = [
+            "z_pred",
+            "z_real",
+        ]
+
+        missing_columns = [
+            name
+            for name in required_columns
+            if name not in factor_data.columns
+        ]
+
+        if missing_columns:
+
+            raise KeyError(
+                f"calibration_data[{factor!r}] is missing "
+                f"{missing_columns}. "
+                f"Available columns are "
+                f"{list(factor_data.columns)}."
+            )
+
+        # -----------------------------------------------------
+        # Historical diagnostic sample:
+        #
+        #   start <= t < T
+        #
+        # if start is None:
+        #
+        #   t < T
+        #
+        # -----------------------------------------------------
+
+        historical_mask = (
+            factor_data.index < plot_date
+        )
+
+        if start_date is not None:
+            historical_mask &= (
+                factor_data.index >= start_date
+            )
+
+        historical = (
+            factor_data.loc[
+                historical_mask,
+                [
+                    "z_pred",
+                    "z_real",
+                ],
+            ]
+            .replace(
+                [np.inf, -np.inf],
+                np.nan,
+            )
+            .dropna()
+        )
+
+        if historical.empty:
+
+            period_text = (
+                f"from {start_date.date()} "
+                if start_date is not None
+                else ""
+            )
+
+            raise ValueError(
+                f"No historical z observations exist "
+                f"{period_text}before {plot_date.date()} "
+                f"for {factor!r}."
+            )
+
+        z_pred_hist = (
+            historical["z_pred"]
+            .astype(float)
+        )
+
+        z_real_hist = (
+            historical["z_real"]
+            .astype(float)
+        )
+
+        # =====================================================
+        # 3. Compute historical forecast R_z^2
+        #
+        #              SSE
+        # R_z^2 = 1 - -----
+        #              SST
+        #
+        # SSE = sum((z_real - z_pred)^2)
+        #
+        # SST = sum((z_real - mean(z_real))^2)
+        #
+        # This is exactly the same definition used in
+        # pooled_bl_forecast_evaluation_gen.
+        #
+        # It may be NEGATIVE.
+        # =====================================================
+
+        n_obs = len(
+            historical
+        )
+
+        z_pred_array = (
+            z_pred_hist
+            .to_numpy(dtype=float)
+        )
+
+        z_real_array = (
+            z_real_hist
+            .to_numpy(dtype=float)
+        )
+
+        ss_res = float(
+            np.sum(
+                (
+                    z_real_array
+                    - z_pred_array
+                ) ** 2
+            )
+        )
+
+        z_real_mean = float(
+            np.mean(
+                z_real_array
+            )
+        )
+
+        ss_tot = float(
+            np.sum(
+                (
+                    z_real_array
+                    - z_real_mean
+                ) ** 2
+            )
+        )
+
+        if ss_tot > 0:
+
+            r2_z = (
+                1.0
+                - ss_res / ss_tot
+            )
+
+        else:
+
+            r2_z = np.nan
+
+        # =====================================================
+        # 4. Determine support for C_T(z)
+        #
+        # Use the actual x values used to fit this exact
+        # calibration function.
+        # =====================================================
+
+        if not hasattr(
+            cal_fn,
+            "x_train",
+        ):
+            raise AttributeError(
+                f"Stored calibration function for "
+                f"{factor!r} does not expose x_train."
+            )
+
+        x_train = np.asarray(
+            cal_fn.x_train,
+            dtype=float,
+        )
+
+        x_train = x_train[
+            np.isfinite(x_train)
+        ]
+
+        if len(x_train) == 0:
+
+            raise ValueError(
+                f"Calibration function for {factor!r} at "
+                f"{plot_date.date()} has no finite x_train values."
+            )
+
+        z_min = float(
+            np.min(x_train)
+        )
+
+        z_max = float(
+            np.max(x_train)
+        )
+
+        if np.isclose(
+            z_min,
+            z_max,
+        ):
+
+            margin = max(
+                abs(z_min) * 0.05,
+                0.1,
+            )
+
+            z_min -= margin
+            z_max += margin
+
+        z_grid = np.linspace(
+            z_min,
+            z_max,
+            int(z_grid_points),
+        )
+
+        # =====================================================
+        # 5. Evaluate ACTUAL stored C_T(z)
+        # =====================================================
+
+        c_grid = np.asarray(
+            cal_fn(z_grid),
+            dtype=float,
+        ).reshape(-1)
+
+        if len(c_grid) != len(z_grid):
+
+            raise ValueError(
+                f"C(z) for {factor!r} returned "
+                f"{len(c_grid)} values for "
+                f"{len(z_grid)} grid points."
+            )
+
+        valid_curve = (
+            np.isfinite(z_grid)
+            & np.isfinite(c_grid)
+        )
+
+        # =====================================================
+        # LEFT y-axis: C_T(z)
+        # =====================================================
+
+        fig.add_trace(
+            go.Scatter(
+                x=z_grid[
+                    valid_curve
+                ],
+                y=c_grid[
+                    valid_curve
+                ],
+                mode="lines",
+                name="C(z)",
+                legendgroup="calibration_function",
+                showlegend=(i == 0),
+                line=dict(
+                    width=3,
+                ),
+                hovertemplate=(
+                    "z_pred = %{x:.3f}<br>"
+                    "C(z) = %{y:.3f}"
+                    "<extra></extra>"
+                ),
+            ),
+            row=row,
+            col=col,
+            secondary_y=False,
+        )
+
+        # =====================================================
+        # RIGHT y-axis: historical z_real vs z_pred
+        # =====================================================
+
+        historical_dates = np.array(
+            [
+                ts.strftime("%Y-%m-%d")
+                for ts in historical.index
+            ]
+        )
+
+        fig.add_trace(
+            go.Scatter(
+                x=z_pred_hist,
+                y=z_real_hist,
+                mode="markers",
+                name="z_realized",
+                legendgroup="z_realized",
+                showlegend=(i == 0),
+                marker=dict(
+                    size=6,
+                    opacity=0.32,
+                    color="gray",
+                ),
+                customdata=historical_dates,
+                hovertemplate=(
+                    "Date = %{customdata}<br>"
+                    "z_pred = %{x:.3f}<br>"
+                    "z_realized = %{y:.3f}"
+                    "<extra></extra>"
+                ),
+            ),
+            row=row,
+            col=col,
+            secondary_y=True,
+        )
+
+        # =====================================================
+        # 45-degree line
+        #
+        # Attached to RIGHT y-axis because it represents
+        #
+        #       z_real = z_pred
+        # =====================================================
+
+        if show_identity_line:
+
+            identity_min = float(
+                min(
+                    z_pred_hist.min(),
+                    z_real_hist.min(),
+                )
+            )
+
+            identity_max = float(
+                max(
+                    z_pred_hist.max(),
+                    z_real_hist.max(),
+                )
+            )
+
+            fig.add_trace(
+                go.Scatter(
+                    x=[
+                        identity_min,
+                        identity_max,
+                    ],
+                    y=[
+                        identity_min,
+                        identity_max,
+                    ],
+                    mode="lines",
+                    name="z_real = z_pred",
+                    legendgroup="identity",
+                    showlegend=(i == 0),
+                    line=dict(
+                        width=1.5,
+                        dash="dot",
+                    ),
+                    hoverinfo="skip",
+                ),
+                row=row,
+                col=col,
+                secondary_y=True,
+            )
+
+        # =====================================================
+        # Reference lines
+        # =====================================================
+
+        if show_zero_lines:
+
+            # C(z) = 0 on primary axis.
+            fig.add_hline(
+                y=0,
+                line_width=1,
+                line_dash="dash",
+                opacity=0.30,
+                row=row,
+                col=col,
+                secondary_y=False,
+            )
+
+            # z_pred = 0
+            fig.add_vline(
+                x=0,
+                line_width=1,
+                line_dash="dash",
+                opacity=0.30,
+                row=row,
+                col=col,
+            )
+
+        # =====================================================
+        # R_z^2 annotation
+        # =====================================================
+
+        if show_r2:
+
+            if np.isfinite(r2_z):
+
+                r2_text = (
+                    f"R²<sub>z</sub> = {r2_z:.3f}"
+                    f"<br>N = {n_obs}"
+                )
+
+            else:
+
+                r2_text = (
+                    "R²<sub>z</sub> = NA"
+                    f"<br>N = {n_obs}"
+                )
+
+            # -------------------------------------------------
+            # Place annotation in upper-left of current panel.
+            #
+            # Because every subplot uses secondary_y=True,
+            # primary y-axis numbers advance as:
+            #
+            # panel 1 -> yaxis
+            # panel 2 -> yaxis3
+            # panel 3 -> yaxis5
+            # ...
+            # -------------------------------------------------
+
+            subplot_number = i + 1
+
+            xaxis_name = (
+                "xaxis"
+                if subplot_number == 1
+                else f"xaxis{subplot_number}"
+            )
+
+            primary_yaxis_number = (
+                2 * subplot_number - 1
+            )
+
+            yaxis_name = (
+                "yaxis"
+                if primary_yaxis_number == 1
+                else f"yaxis{primary_yaxis_number}"
+            )
+
+            x_domain = fig.layout[
+                xaxis_name
+            ].domain
+
+            y_domain = fig.layout[
+                yaxis_name
+            ].domain
+
+            fig.add_annotation(
+                x=x_domain[0] + 0.01,
+                y=y_domain[1] - 0.01,
+                xref="paper",
+                yref="paper",
+                text=r2_text,
+                showarrow=False,
+                xanchor="left",
+                yanchor="top",
+                align="left",
+                bgcolor="rgba(255,255,255,0.75)",
+                borderwidth=0,
+                font=dict(
+                    size=11,
+                ),
+            )
+
+
+        # =====================================================
+        # Axis labels
+        # =====================================================
+        
+        fig.update_xaxes(
+            title_text="z_pred",
+            zeroline=False,
+            row=row,
+            col=col,
+        )
+        
+        fig.update_yaxes(
+            title_text="C(z)",
+            zeroline=False,
+            row=row,
+            col=col,
+            secondary_y=False,
+        )
+        
+        fig.update_yaxes(
+            title_text="z_realized",
+            zeroline=False,
+            row=row,
+            col=col,
+            secondary_y=True,
+        )
+        
+        # =====================================================
+        # Align zero level between left and right y-axes
+        # =====================================================
+        
+        c_valid = c_grid[np.isfinite(c_grid)]
+        
+        left_abs_max = (
+            float(np.max(np.abs(c_valid)))
+            if len(c_valid) > 0
+            else 1.0
+        )
+        
+        right_abs_max = (
+            float(np.max(np.abs(z_real_hist.to_numpy(dtype=float))))
+            if len(z_real_hist) > 0
+            else 1.0
+        )
+        
+        left_limit = 1.05 * left_abs_max
+        right_limit = 1.05 * right_abs_max
+        
+        if left_limit == 0:
+            left_limit = 1.0
+        
+        if right_limit == 0:
+            right_limit = 1.0
+        
+        fig.update_yaxes(
+            range=[-left_limit, left_limit],
+            row=row,
+            col=col,
+            secondary_y=False,
+        )
+        
+        fig.update_yaxes(
+            range=[-right_limit, right_limit],
+            row=row,
+            col=col,
+            secondary_y=True,
+        )
+        
+
+    # =========================================================
+    # Figure title / metadata
+    # =========================================================
+
+    subtitle_parts = [
+        f"T = {plot_date.strftime('%Y-%m-%d')}"
+    ]
+
+    if start_date is not None:
+        subtitle_parts.append(
+            f"evaluation start = {start_date.strftime('%Y-%m-%d')}"
+        )
+    else:
+        subtitle_parts.append(
+            "evaluation start = full history"
+        )
+
+    if bundle_target is not None:
+        subtitle_parts.append(
+            f"target = {bundle_target}"
+        )
+
+    if bundle_method is not None:
+        subtitle_parts.append(
+            f"method = {bundle_method}"
+        )
+
+    subtitle_parts.append(
+        "gray points: start ≤ t < T"
+        if start_date is not None
+        else "gray points: t < T"
+    )
+
+    fig.update_layout(
+        title=(
+            "Calibration Function Diagnostics"
+            "<br><sup>"
+            + " | ".join(
+                subtitle_parts
+            )
+            + "</sup>"
+        ),
+        width=width,
+        height=row_height * n_rows,
+        template="plotly_white",
+        hovermode="closest",
+        legend=dict(
+            orientation="h",
+            yanchor="bottom",
+            y=1.02,
+            xanchor="left",
+            x=0.0,
+        ),
+        margin=dict(
+            l=70,
+            r=70,
+            t=105,
+            b=60,
+        ),
+    )
+
+    return fig

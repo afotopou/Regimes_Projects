@@ -1,4465 +1,2669 @@
-"""
-Random Forest walk-forward factor model pipeline.
+"""REGIMES Black-Litterman and Portfolio Construction Module.
 
-Canonical REGIMES v1.0.2 module: RF training, BL-style objective, monthly refit, strictly walk-forward empirical calibration, confidence-calibrated views, and parallelization safety fixes.
+Version
+-------
+Version 1.2 development module.
 
-This module is the RandomForestRegressor analogue of the original tree pipeline.
-It imports unchanged utilities from tree_rf_common.py.
+Purpose
+-------
+This module implements the portfolio-construction stage of the REGIMES
+framework. It reuses the existing Random-Forest module for equilibrium
+statistics and empirical confidence calibration, then performs:
 
-Common / unchanged functions are intentionally not duplicated here. Put
-`tree_rf_common.py` in the same folder as this file, then import this module.
+1. construction of absolute and relative Black-Litterman views;
+2. Idzorek/Walters conversion of view confidence into Omega;
+3. Black-Litterman posterior-return and posterior-covariance estimation;
+4. constrained portfolio optimization with CVXPY;
+5. monthly walk-forward portfolio backtesting;
+6. portfolio-performance comparison and graphing.
 
-Quick usage examples
---------------------
+Design principles
+-----------------
+- The optimization universe remains the original FF factor basis.
+- Relative portfolios such as ``HML_minus_CMA`` are views, not optimization
+  assets.
+- Relative and absolute views are represented through the P matrix.
+- Existing REGIMES functions compute equilibrium statistics and the empirical
+  calibration function C_f(z); this module does not duplicate that logic.
+- Each view may have a different empirical confidence.
+- Confidence is mapped into diagonal Idzorek uncertainty view by view.
+- Black-Litterman inference and portfolio optimization remain separate stages.
+- The posterior outputs can therefore be used with increasingly sophisticated
+  constraints without changing the BL implementation.
 
-1) Yearly walk-forward over half-lives, using the BL-style objective::
+Typical optimization and view universes
+---------------------------------------
+The optimization assets remain the original FF basis::
 
-    grid_kwargs_rf = {
-        "n_estimators_grid": [50],
-        "max_depth_grid": [4],
-        "min_samples_leaf_grid": [10],
-        "min_samples_split_grid": [20],
-        "max_features_grid": [2, 4, 7],
-        "bootstrap_grid": [True],
-        "max_samples_grid": [None],
-        "use_distance_weights_grid": [True],
-        "bandwidth_percentile_grid": [20, 40],
-        "distance_power_grid": [1, 2],
-        "return_weight_power_grid": [0.0, 0.5, 1.0, 2.0],
-        "objective": ["ic_z", "da_centered", "dp_bl"],
-        "objective_simplex_n": 4,
-        "n_jobs": -1,
-        "random_state": 42,
-    }
+    asset_names = [
+        "CMA",
+        "HML",
+        "SMB",
+        "MOM",
+        "MKT_RF",
+        "RMW",
+    ]
 
-    results_by_half_life_rf, combined_results_df_rf, combined_predictions_df_rf = (
-        run_random_forest_walkforward_for_half_lives_parallel(
-            ff6_df_rel=ff6_df_rel,
-            economic_variables_final=economic_variables_final,
-            half_lives=[None, 120, 180, 240],
-            first_validation_year=2020,
-            last_validation_year=2022,
-            validation_window_years=3,
-            train_start="1978-01-01",
-            factor_cols=None,
-            grid_kwargs=grid_kwargs_rf,
-            recovery=True,
-            recovery_dir="rf_recovery_rf_parallel_3yr",
-            n_half_life_jobs=4,
-        )
+The selected views may include relative combinations::
+
+    view_names = [
+        "CMA",
+        "HML_minus_CMA",
+        "SMB",
+        "MOM",
+        "MKT_RF",
+        "RMW",
+    ]
+
+With this ordering, ``HML_minus_CMA`` becomes the P row::
+
+    [-1, 1, 0, 0, 0, 0]
+
+because the optimization columns are::
+
+    [CMA, HML, SMB, MOM, MKT_RF, RMW]
+
+Required dependencies
+---------------------
+- numpy
+- pandas
+- matplotlib
+- cvxpy
+- the existing REGIMES RF module
+
+Quick start
+-----------
+
+Example 1: Load the existing REGIMES RF/calibration functions
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+    rf_api = load_regimes_rf_functions(
+        module_name="REGIMES_random_forest_walkforward_core_v1_0_1_POOLED_EVAL"
     )
 
-2) Backward-compatible legacy objective::
+Example 2: Build the view matrix
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-    grid_kwargs_rf = {
-        "n_estimators_grid": [50],
-        "max_depth_grid": [4],
-        "objective": "ic",
-        "n_jobs": -1,
-    }
-
-3) Monthly refit from selected yearly best parameters::
-
-    monthly_predictions_df, monthly_results_df = refit_monthly_from_best_params_parallel(
-        best_model_params_df=combined_results_df_rf,
-        ff6_df_rel=ff6_df_rel,
-        economic_variables_final=economic_variables_final,
-        train_start="1978-01-01",
-        factor_cols=None,
-        n_jobs=1,
-        n_half_life_jobs=4,
+    P = build_view_matrix(
+        asset_names=asset_names,
+        view_names=view_names,
     )
 
-4) Empirical calibration and confidence-calibrated BL views::
+Example 3: Fit empirical calibration functions and produce gamma
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+This step reuses the existing REGIMES functions for C_f(z) and calibrated
+views::
 
-    cal_fns, cal_data, cal_summary = fit_empirical_calibration_functions_by_factor(
-        predictions_df=monthly_predictions_df,
-        returns_df=ff6_df_rel,
-        half_life=120,
-        half_life_label="time_decay_hl_120",
-        method="equal_frequency_bins",      # also: equal_width_bins, kernel, spline, isotonic
-        calibration_target="sign_success", # also: da_centered, dp_bl, negative_abs_error
+    calibration = prepare_bl_calibration(
+        predicted_returns_df=monthly_predictions_df_prod,
+        view_returns_df=ff6_df_rel,
+        view_names=view_names,
+        half_life=None,
+        half_life_label="no_time_decay",
+        rf_api=rf_api,
+        method="equal_frequency_bins",
+        calibration_target="sign_success",
         n_bins=5,
         min_bin_obs=6,
         confidence_transform="auto",
-        calibration_x="signed",
-        calibration_min_history=24,
-        calibration_window=None,
     )
 
-    views_df, gamma_df, view_details_df = compute_confidence_calibrated_views(
-        predicted_returns_df=monthly_predictions_df,
-        returns_df=ff6_df_rel,
-        calibration_functions=cal_fns,
-        half_life=120,
-        half_life_label="time_decay_hl_120",
+The returned dictionary contains::
+
+    calibration["calibration_functions"]
+    calibration["calibration_data"]
+    calibration["calibration_summary"]
+    calibration["raw_predictions"]
+    calibration["calibrated_views"]
+    calibration["gamma"]
+    calibration["view_details"]
+
+Example 4: Inspect one month's BL inputs
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+The prior and covariance are indexed by the information month t, while the
+prediction is indexed by the realized return month t+1::
+
+    prior_df, prior_sigma_df = compute_asset_prior_series(
+        asset_returns_df=ff6_df_rel[asset_names],
+        half_life=None,
+        rf_api=rf_api,
+        equilibrium_method="auto",
+        equilibrium_min_periods=12,
     )
 
-5) Pooled equilibrium-relative forecast evaluation by half-life label::
-
-    pooled_stats_by_label = {}
-
-    for label in combined_predictions_df_rf.columns.get_level_values(0).unique():
-        half_life = None if label == "no_time_decay" else int(label.rsplit("_", 1)[-1])
-
-        pooled_stats_by_label[label] = pooled_bl_forecast_evaluation(
-            predictions_df=monthly_predictions_rf[label],
-            ff6_df_rel=ff6_df_rel,
-            half_life=half_life,
-            equilibrium_method="auto",
-            start="2005-02-28",
-            end="2025-12-31",
-            n_quantiles=10,
-        )
-
-    pooled_stats_by_label_monthly = pd.concat(
-        pooled_stats_by_label,
-        names=["half_life_label", "factor"],
+    covariance_by_date = compute_progressive_covariance(
+        returns_df=ff6_df_rel[asset_names],
+        half_life=None,
+        method="auto",
+        min_periods=60,
     )
 
-Recovery architecture
----------------------
-With ``recovery=True``, each completed factor/year is stored incrementally
-under ``<recovery_dir>/<half_life>_dataset`` as partitioned Parquet files.
-Small factor-level Excel workbooks are written under the dataset's
-``excel_checkpoints`` folder. The compact cumulative Excel workbook is written
-only once at the end by default.
+    inputs = build_bl_view_inputs(
+        prediction_date="2020-01-31",
+        asset_returns_df=ff6_df_rel[asset_names],
+        calibration_bundle=calibration,
+        asset_names=asset_names,
+        view_names=view_names,
+        p_matrix=P,
+        prior_df=prior_df,
+        covariance_by_date=covariance_by_date,
+        tau=0.05,
+        q_mode="raw",
+    )
 
-The optional Parquet dependency can be installed with::
+The main returned objects are::
 
-    conda install -c conda-forge pyarrow
+    inputs["prior_returns"]
+    inputs["covariance"]
+    inputs["p_matrix"]
+    inputs["q_views"]
+    inputs["confidences"]
+    inputs["omega"]
+    inputs["view_diagnostics"]
 
-Full grid results and diagnostics remain available in Parquet and in the
-returned DataFrames, but are deliberately excluded from the cumulative Excel
-workbook.
+Example 5: Compute the Black-Litterman posterior
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
+    posterior = compute_black_litterman_posterior(
+        covariance=inputs["covariance"],
+        prior_returns=inputs["prior_returns"],
+        p_matrix=inputs["p_matrix"],
+        q_views=inputs["q_views"],
+        confidences=inputs["confidences"],
+        tau=0.05,
+        omega=inputs["omega"],
+        use_pypfopt=True,
+    )
+
+The main returned objects are::
+
+    posterior["posterior_returns"]
+    posterior["posterior_covariance"]
+    posterior["omega"]
+    posterior["diagnostics"]
+
+Example 6: Optimize one posterior
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+    optimization = optimize_bl_posterior(
+        posterior_returns=posterior["posterior_returns"],
+        posterior_covariance=posterior["posterior_covariance"],
+        objective="max_quadratic_utility",
+        risk_aversion=3.0,
+        weight_bounds=(-1.0, 1.0),
+        net_exposure=1.0,
+        gross_exposure_limit=None,
+    )
+
+    weights = optimization["weights"]
+
+Example 7: Run the complete monthly BL backtest
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+The recommended baseline uses the raw RF forecast as Q and empirical gamma
+only through Idzorek Omega::
+
+    bl_results = run_bl_portfolio_backtest(
+        asset_returns_df=ff6_df_rel[asset_names],
+        calibration_bundle=calibration,
+        asset_names=asset_names,
+        view_names=view_names,
+        half_life=None,
+        rf_api=rf_api,
+        equilibrium_method="auto",
+        covariance_method="auto",
+        covariance_min_periods=60,
+        tau=0.05,
+        q_mode="raw",
+        optimizer_objective="max_quadratic_utility",
+        risk_aversion=3.0,
+        weight_bounds=(-1.0, 1.0),
+        net_exposure=1.0,
+        gross_exposure_limit=None,
+        start="2000-02-28",
+        end="2025-12-31",
+        verbose=True,
+    )
+
+Important outputs include::
+
+    bl_results["weights"]
+    bl_results["portfolio_returns"]
+    bl_results["posterior_returns"]
+    bl_results["posterior_covariance_by_date"]
+    bl_results["omega_by_date"]
+    bl_results["view_diagnostics_by_date"]
+    bl_results["diagnostics"]
+
+Example 8: Compare and graph portfolios
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+    comparison = compare_portfolios(
+        {
+            "BL": bl_results["portfolio_returns"],
+            "Equal Weight": bl_results["equal_weight_returns"],
+        },
+        periods_per_year=12,
+    )
+
+    fig, ax = plot_cumulative_returns(
+        {
+            "BL": bl_results["portfolio_returns"],
+            "Equal Weight": bl_results["equal_weight_returns"],
+        }
+    )
+
+Confidence and Q specifications
+-------------------------------
+
+``q_mode='raw'``
+    Q is the raw RF prediction. Empirical walk-forward gamma enters only
+    through Idzorek Omega. Confidence therefore affects Omega but does not
+    shrink Q.
+
+``q_mode='raw_fixed_confidence'``
+    Q is the raw RF prediction and Idzorek Omega uses a user-specified
+    fixed confidence rather than empirical gamma. Because this mode does
+    not require empirical gamma or calibrated views, it can retain the
+    initial months before empirical calibration becomes available.
+
+    Under the Walters/Idzorek shortcut,
+
+        Omega_k = tau * ((1 - c_k) / c_k) * (P_k Sigma P_k')
+
+    so ``fixed_confidence=0.5`` gives
+
+        Omega_k = tau * (P_k Sigma P_k')
+
+    which reproduces the original diagonal He-Litterman uncertainty scale.
+
+``q_mode='calibrated'``
+    Q is first shrunk toward equilibrium using the empirical calibrated
+    confidence gamma, and the same empirical gamma is also used in
+    Idzorek Omega. This is the deliberately conservative double-shrinkage
+    specification: calibration affects both Q and Omega.
+
+``q_mode='calibrated_q_fixed_confidence'``
+    Q is the confidence-calibrated (shrunk) view, while Idzorek Omega uses
+    a user-specified fixed confidence rather than the empirical gamma.
+    This separates calibration of the view level Q from the confidence
+    assigned to that view through Omega.
+
+    ``fixed_confidence=0.5`` reproduces the diagonal He-Litterman Omega
+    scale while retaining the calibrated Q.
+
+    ``fixed_confidence=1.0`` represents effectively unit confidence in
+    the calibrated Q. Numerically, the Idzorek helper clips confidence
+    below one, so Omega becomes very small rather than exactly zero and
+    the posterior view approaches the calibrated Q.
+
+
+Section map
+-----------
+1. Existing RF-module API
+2. General helpers
+3. View matrix construction
+4. Existing empirical calibration interface
+5. Progressive prior and covariance
+6. Idzorek Omega and Black-Litterman posterior
+7. Single-date BL inputs
+8. Constrained optimization
+9. Monthly BL backtest
+10. Portfolio comparison
+11. Plotting
 """
 
-import os
-import json
-from pathlib import Path
-import time
-import numpy as np
-import pandas as pd
-
-from itertools import product
-from sklearn.ensemble import RandomForestRegressor
-from sklearn.metrics import mean_squared_error, r2_score
-
-from tree_rf_common import (
-    _month_end_index,
-    _safe_ic,
-    _effective_sample_size,
-    save_walkforward_recovery_workbook,
-    read_walkforward_recovery_workbook,
-)
-
-
-# ============================================================
-# 1. Helpers: equilibrium statistics, z-scores, metrics, objectives
-# ============================================================
-
-from itertools import combinations_with_replacement
-from joblib import Parallel, delayed
-
-
-def _coerce_metric_name(name):
-    """Normalize metric aliases used in objective specifications."""
-    aliases = {
-        "ic": "ic",
-        "raw_ic": "ic",
-        "test_ic": "ic",
-        "abs_ic": "abs_ic",
-        "r2": "r2",
-        "mse": "mse",
-        "rmse": "rmse",
-        "ic_z": "ic_z",
-        "z_ic": "ic_z",
-        "abs_ic_z": "abs_ic_z",
-        "abs_z_ic": "abs_ic_z",
-        "da": "da",
-        "directional_accuracy": "da",
-        "da_centered": "da_centered",
-        "centered_da": "da_centered",
-        "dp_bl": "dp_bl",
-        "dp^{bl}": "dp_bl",
-        "bl_directional_payoff": "dp_bl",
-        "mse_z": "mse_z",
-        "z_mse": "mse_z",
-        "rmse_z": "rmse_z",
-        "z_rmse": "rmse_z",
-    }
-    key = str(name).strip().lower()
-    if key not in aliases:
-        raise ValueError(
-            f"Unknown objective/metric '{name}'. Supported metrics are: "
-            "ic, abs_ic, r2, mse, rmse, ic_z, abs_ic_z, da, "
-            "da_centered, dp_bl, mse_z, rmse_z."
-        )
-    return aliases[key]
-
-
-def _safe_corr(a, b):
-    """Correlation with NaN/constant protection."""
-    x = pd.Series(a, dtype=float)
-    y = pd.Series(b, dtype=float)
-    common = x.dropna().index.intersection(y.dropna().index)
-    if len(common) < 2:
-        return np.nan
-    x = x.loc[common]
-    y = y.loc[common]
-    if x.nunique(dropna=True) <= 1 or y.nunique(dropna=True) <= 1:
-        return np.nan
-    return float(x.corr(y))
-
-
-def compute_equilibrium_stats(
-    returns_df,
-    half_life=None,
-    method="auto",
-    min_periods=12,
-):
-    """
-    Compute progressive historical equilibrium mean and volatility.
-
-    Timing convention
-    -----------------
-    At month t, pi_t and sigma_t are computed using information available
-    through month t only. These values are later used to evaluate the
-    prediction made with X_t for r_{t+1}.
-
-    method
-    ------
-    "auto"      : EWMA if half_life is not None, otherwise expanding.
-    "expanding" : expanding historical mean/std.
-    "ewma"      : exponentially weighted mean/std using half_life.
-    "rolling"   : not implemented here; reserved for future extensions.
-    "none"      : returns NaN statistics.
-    "fixed"     : alias for expanding.
-    "uniform"   : alias for expanding.
-    "time_decay": alias for ewma.
-    "ewma" requires half_life.
-    """
-    returns = _month_end_index(returns_df).astype(float)
-
-    if method is None:
-        method = "auto"
-    method = str(method).lower()
-
-    if method == "auto":
-        method = "ewma" if half_life is not None else "expanding"
-    if method in ("fixed", "uniform"):
-        method = "expanding"
-    if method == "time_decay":
-        method = "ewma"
-
-    if method == "none":
-        pi = pd.DataFrame(np.nan, index=returns.index, columns=returns.columns)
-        sigma = pi.copy()
-    elif method == "expanding":
-        pi = returns.expanding(min_periods=min_periods).mean()
-        sigma = returns.expanding(min_periods=min_periods).std(ddof=1)
-    elif method == "ewma":
-        if half_life is None:
-            raise ValueError("equilibrium_method='ewma' requires half_life not None.")
-        pi = returns.ewm(halflife=half_life, min_periods=min_periods, adjust=False).mean()
-        sigma = returns.ewm(halflife=half_life, min_periods=min_periods, adjust=False).std(bias=False)
-    else:
-        raise ValueError("equilibrium_method must be 'auto', 'expanding', 'ewma', or 'none'.")
-
-    sigma = sigma.replace(0.0, np.nan)
-    return pi, sigma
-
-
-def compute_forward_z_scores(
-    returns_df,
-    half_life=None,
-    method="auto",
-    min_periods=12,
-):
-    """
-    Precompute forward z-scores used by the RF pipeline.
-
-    For each predictor month t:
-        z_real,t+1 = (r_{t+1} - pi_t) / sigma_t
-
-    The returned DataFrame is indexed by the predictor month t, matching X_t
-    and y_forward = returns.shift(-1). This is the object used for
-    return-magnitude sample weights.
-    """
-    returns = _month_end_index(returns_df).astype(float)
-    pi, sigma = compute_equilibrium_stats(
-        returns,
-        half_life=half_life,
-        method=method,
-        min_periods=min_periods,
-    )
-    y_forward = returns.shift(-1)
-    z_forward = (y_forward - pi) / sigma
-    return z_forward, pi, sigma
-
-
-def compute_prediction_z_scores(predicted_returns, realized_returns, pi, sigma):
-    """
-    Compute z_pred,t+1 and z_real,t+1 for prediction-month-indexed data.
-
-    predicted_returns and realized_returns are indexed by the realized return
-    month t+1. Equilibrium statistics pi and sigma are indexed by the
-    information month t. Internally this function aligns each prediction month
-    with the previous month-end equilibrium estimate.
-    """
-    pred = pd.Series(predicted_returns, dtype=float).dropna()
-    real = pd.Series(realized_returns, dtype=float)
-    pi_s = pd.Series(pi, dtype=float)
-    sigma_s = pd.Series(sigma, dtype=float).replace(0.0, np.nan)
-
-    rows = []
-    for pred_date, pred_value in pred.items():
-        info_date = (pd.Timestamp(pred_date) - pd.offsets.MonthEnd(1)).to_period("M").to_timestamp("M")
-        if pred_date not in real.index or info_date not in pi_s.index or info_date not in sigma_s.index:
-            continue
-        denom = sigma_s.loc[info_date]
-        if pd.isna(denom) or denom == 0:
-            continue
-        r_value = real.loc[pred_date]
-        if pd.isna(r_value):
-            continue
-        rows.append({
-            "prediction_date": pred_date,
-            "info_date": info_date,
-            "pred": pred_value,
-            "real": r_value,
-            "pi": pi_s.loc[info_date],
-            "sigma": denom,
-            "z_pred": (pred_value - pi_s.loc[info_date]) / denom,
-            "z_real": (r_value - pi_s.loc[info_date]) / denom,
-        })
-
-    if not rows:
-        return pd.DataFrame(columns=["prediction_date", "info_date", "pred", "real", "pi", "sigma", "z_pred", "z_real"])
-    return pd.DataFrame(rows).set_index("prediction_date")
-
-
-def compute_rf_forecast_metrics(
-    y_pred,
-    y_real,
-    pi=None,
-    sigma=None,
-    prefix="test_",
-):
-    """
-    Compute raw and equilibrium-relative RF evaluation metrics.
-
-    Raw metrics:
-        mse, rmse, r2, ic
-
-    BL/equilibrium-relative metrics:
-        ic_z, da, da_centered, dp_bl, mse_z, rmse_z
-
-    If pi/sigma are not provided, z-based metrics are returned as NaN.
-    """
-    pred = pd.Series(y_pred, dtype=float).dropna()
-    real = pd.Series(y_real, dtype=float)
-    idx = pred.index.intersection(real.dropna().index)
-    pred = pred.loc[idx]
-    real = real.loc[idx]
-
-    out = {}
-    n = len(idx)
-    out[prefix + "n"] = n
-
-    if n == 0:
-        raw_names = ["mse", "rmse", "r2", "ic"]
-        z_names = ["ic_z", "abs_ic_z", "da", "da_centered", "dp_bl", "mse_z", "rmse_z"]
-        for name in raw_names + z_names:
-            out[prefix + name] = np.nan
-        return out
-
-    mse = mean_squared_error(real, pred)
-    out[prefix + "mse"] = mse
-    out[prefix + "rmse"] = float(np.sqrt(mse))
-    out[prefix + "r2"] = r2_score(real, pred) if n >= 2 else np.nan
-    out[prefix + "ic"] = _safe_corr(pred, real)
-
-    if pi is None or sigma is None:
-        z_df = pd.DataFrame()
-    else:
-        z_df = compute_prediction_z_scores(pred, real, pi, sigma)
-
-    if z_df.empty:
-        out[prefix + "ic_z"] = np.nan
-        out[prefix + "abs_ic_z"] = np.nan
-        out[prefix + "da"] = np.nan
-        out[prefix + "da_centered"] = np.nan
-        out[prefix + "dp_bl"] = np.nan
-        out[prefix + "mse_z"] = np.nan
-        out[prefix + "rmse_z"] = np.nan
-    else:
-        z_pred = z_df["z_pred"]
-        z_real = z_df["z_real"]
-        ic_z = _safe_corr(z_pred, z_real)
-        signs_valid = z_pred.notna() & z_real.notna() & (z_pred != 0) & (z_real != 0)
-        if signs_valid.sum() == 0:
-            da = np.nan
-        else:
-            da = float((np.sign(z_pred[signs_valid]) == np.sign(z_real[signs_valid])).mean())
-        dp_bl = float((np.sign(z_pred) * z_real).dropna().mean()) if len(z_df) else np.nan
-        mse_z = mean_squared_error(z_real, z_pred) if len(z_df) else np.nan
-        out[prefix + "ic_z"] = ic_z
-        out[prefix + "abs_ic_z"] = abs(ic_z) if pd.notna(ic_z) else np.nan
-        out[prefix + "da"] = da
-        out[prefix + "da_centered"] = da - 0.5 if pd.notna(da) else np.nan
-        out[prefix + "dp_bl"] = dp_bl
-        out[prefix + "mse_z"] = mse_z
-        out[prefix + "rmse_z"] = float(np.sqrt(mse_z)) if pd.notna(mse_z) else np.nan
-
-    return out
-
-
-def _metric_value_from_metrics(metrics, metric_name, prefix="test_"):
-    """Return a maximization-oriented metric value from a metrics dict/Series."""
-    name = _coerce_metric_name(metric_name)
-    key = prefix + name
-    if name == "mse":
-        return -metrics.get(prefix + "mse", np.nan)
-    if name == "rmse":
-        return -metrics.get(prefix + "rmse", np.nan)
-    if name == "mse_z":
-        return -metrics.get(prefix + "mse_z", np.nan)
-    if name == "rmse_z":
-        return -metrics.get(prefix + "rmse_z", np.nan)
-    if name == "abs_ic":
-        value = metrics.get(prefix + "ic", np.nan)
-        return abs(value) if pd.notna(value) else np.nan
-    return metrics.get(key, np.nan)
-
-
-def generate_objective_weight_lattice(metric_names, objective_simplex_n=4, partition_n=None):
-    """
-    Generate non-negative objective weights on the simplex.
-
-    If objective_simplex_n=4, the grid step is 1/4 = 0.25. For three metrics,
-    the generated weights are all (a,b,c) with a+b+c=1 and each component
-    in {0, 0.25, 0.50, 0.75, 1.00}.
-
-    Backward compatibility
-    ----------------------
-    partition_n is accepted as an alias for objective_simplex_n.
-    """
-    if partition_n is not None:
-        objective_simplex_n = partition_n
-
-    metric_names = [_coerce_metric_name(m) for m in metric_names]
-    k = len(metric_names)
-    n = int(objective_simplex_n)
-    if n <= 0:
-        raise ValueError("objective_simplex_n must be a positive integer.")
-
-    weights = []
-
-    def rec(remaining, slots, prefix):
-        if slots == 1:
-            weights.append(prefix + [remaining])
-            return
-        for v in range(remaining + 1):
-            rec(remaining - v, slots - 1, prefix + [v])
-
-    rec(n, k, [])
-    rows = []
-    for ints in weights:
-        row = {m: v / n for m, v in zip(metric_names, ints)}
-        row["objective_label"] = "+".join(f"{m}:{row[m]:.4g}" for m in metric_names)
-        rows.append(row)
-    return rows
-
-
-def _build_objective_weight_grid(objective, objective_simplex_n=4, objective_weights_grid=None, objective_partition_n=None):
-    """
-    Backward-compatible objective specification.
-
-    objective can be:
-        - str: legacy objective, e.g. "mse", "ic", "r2"
-        - list/tuple of metric names: generate simplex lattice weights
-
-    objective_weights_grid can override the generated lattice. It should be
-    a list of dicts, e.g. [{"ic_z":0.5, "da_centered":0.25, "dp_bl":0.25}].
-    """
-    if isinstance(objective, str):
-        metrics = [_coerce_metric_name(objective)]
-        return [{metrics[0]: 1.0, "objective_label": metrics[0]}], metrics
-
-    metrics = [_coerce_metric_name(m) for m in objective]
-    if len(metrics) == 0:
-        raise ValueError("objective metric list cannot be empty.")
-
-    if objective_weights_grid is None:
-        if objective_partition_n is not None:
-            objective_simplex_n = objective_partition_n
-        grid = generate_objective_weight_lattice(metrics, objective_simplex_n=objective_simplex_n)
-    else:
-        grid = []
-        for w in objective_weights_grid:
-            row = {_coerce_metric_name(k): float(v) for k, v in w.items() if k != "objective_label"}
-            missing = [m for m in metrics if m not in row]
-            if missing:
-                raise ValueError(f"objective_weights_grid entry missing metrics: {missing}")
-            total = sum(row[m] for m in metrics)
-            if not np.isclose(total, 1.0):
-                raise ValueError("Each objective_weights_grid entry must sum to 1.")
-            row["objective_label"] = w.get("objective_label", "+".join(f"{m}:{row[m]:.4g}" for m in metrics))
-            grid.append(row)
-    return grid, metrics
-
-
-def compute_objective_score(metrics, objective_weights, metric_names, prefix="test_"):
-    """Compute the linear-combination objective score from stored metrics."""
-    score = 0.0
-    valid_any = False
-    for m in metric_names:
-        val = _metric_value_from_metrics(metrics, m, prefix=prefix)
-        weight = objective_weights.get(m, 0.0)
-        if pd.notna(val):
-            score += weight * val
-            valid_any = True
-        else:
-            return np.nan
-    return score if valid_any else np.nan
-
-
-def _summarize_grid_results_numeric_safe(grid_results_df, group_cols):
-    """
-    Summarize grid-search rows while aggregating only numeric metric columns.
-
-    This avoids pandas aggregation failures caused by non-numeric columns whose
-    names begin with ``test_`` such as ``test_start`` and ``test_end``.
-    """
-    if grid_results_df is None or grid_results_df.empty:
-        return pd.DataFrame()
-
-    group_cols = [c for c in group_cols if c in grid_results_df.columns]
-
-    agg_map = {
-        "avg_score": ("score", "mean"),
-        "median_score": ("score", "median"),
-        "std_score": ("score", "std"),
-        "n_windows": ("score", "count"),
-    }
-
-    numeric_cols = set(grid_results_df.select_dtypes(include=[np.number, "bool"]).columns)
-    metric_cols = [
-        c for c in grid_results_df.columns
-        if c.startswith("test_") and c in numeric_cols
-    ]
-
-    for col in metric_cols:
-        suffix = col.replace("test_", "")
-        agg_map[f"avg_{suffix}"] = (col, "mean")
-        agg_map[f"median_{suffix}"] = (col, "median")
-        agg_map[f"std_{suffix}"] = (col, "std")
-
-    return (
-        grid_results_df
-        .groupby(group_cols, as_index=False, dropna=False)
-        .agg(**agg_map)
-    )
-
-
-def _best_params_from_param_summary(param_summary_df):
-    """Return the best parameter row per factor from a parameter summary."""
-    if param_summary_df is None or param_summary_df.empty:
-        return pd.DataFrame()
-    return (
-        param_summary_df
-        .sort_values(["factor", "avg_score"], ascending=[True, False])
-        .groupby("factor", as_index=False)
-        .head(1)
-        .set_index("factor")
-        .sort_index()
-    )
-
-
-def _safe_path_component(value):
-    """Convert a factor/label value into a filesystem-safe path component."""
-    value = str(value)
-    for old, new in [("/", "_"), ("\\", "_"), (" ", "_"), (":", "_"), ("*", "_")]:
-        value = value.replace(old, new)
-    return value
-
-
-def _require_parquet_engine():
-    """
-    Verify that pandas can write Parquet files.
-
-    The incremental recovery format requires either ``pyarrow`` or
-    ``fastparquet``. The check is performed only when Parquet recovery is
-    actually used, so importing this module does not require either package.
-    """
-    try:
-        import pyarrow  # noqa: F401
-        return "pyarrow"
-    except ImportError:
-        try:
-            import fastparquet  # noqa: F401
-            return "fastparquet"
-        except ImportError as exc:
-            raise ImportError(
-                "Incremental Parquet recovery requires 'pyarrow' or "
-                "'fastparquet'. Install one in the active environment, for "
-                "example: conda install -c conda-forge pyarrow"
-            ) from exc
-
-
-def _atomic_write_parquet(df, output_file, compression="snappy"):
-    """Write a DataFrame atomically so interrupted writes do not corrupt recovery."""
-    _require_parquet_engine()
-    output_file = os.fspath(output_file)
-    os.makedirs(os.path.dirname(output_file) or ".", exist_ok=True)
-    temp_file = output_file + ".tmp.parquet"
-    df.to_parquet(temp_file, index=True, compression=compression)
-    os.replace(temp_file, output_file)
-
-
-def _recovery_partition_file(
-    recovery_dataset_dir,
-    table_name,
-    validation_year,
-    final_test_year,
-    factor,
-):
-    """Return the deterministic Parquet path for one factor/year/table unit."""
-    return os.path.join(
-        recovery_dataset_dir,
-        table_name,
-        f"validation_year={int(validation_year)}",
-        f"final_test_year={int(final_test_year)}",
-        f"factor={_safe_path_component(factor)}.parquet",
-    )
-
-
-def _write_factor_parquet_recovery(
-    recovery_dataset_dir,
-    validation_year,
-    final_test_year,
-    factor,
-    predictions_df,
-    results_df,
-    diag_df,
-    grid_results_df,
-    param_summary_df,
-    best_params_df,
-    timing_df,
-    metadata=None,
-    compression="snappy",
-):
-    """
-    Persist one completed factor/year unit as independent Parquet files.
-
-    Each logical output table is stored separately. Existing files for the same
-    factor/year are replaced atomically; files from earlier factors or years are
-    never rewritten. This makes checkpoint time approximately independent of
-    the total accumulated run size.
-    """
-    tables = {
-        "predictions": predictions_df,
-        "results": results_df,
-        "diagnostics": diag_df,
-        "grid_results": grid_results_df,
-        "param_summary": param_summary_df,
-        "best_params": best_params_df,
-        "timing": timing_df,
-    }
-    for table_name, frame in tables.items():
-        if frame is None:
-            frame = pd.DataFrame()
-        path = _recovery_partition_file(
-            recovery_dataset_dir,
-            table_name,
-            validation_year,
-            final_test_year,
-            factor,
-        )
-        _atomic_write_parquet(frame, path, compression=compression)
-
-    metadata_path = os.path.join(recovery_dataset_dir, "metadata.json")
-    os.makedirs(recovery_dataset_dir, exist_ok=True)
-    metadata_out = dict(metadata or {})
-    metadata_out.update({
-        "last_completed_validation_year": int(validation_year),
-        "last_completed_final_test_year": int(final_test_year),
-        "last_completed_factor": str(factor),
-        "recovery_format": "partitioned_parquet",
-    })
-    temp_metadata = metadata_path + ".tmp"
-    with open(temp_metadata, "w", encoding="utf-8") as fh:
-        json.dump(metadata_out, fh, indent=2, default=str)
-    os.replace(temp_metadata, metadata_path)
-
-
-def _read_partitioned_recovery_table(recovery_dataset_dir, table_name):
-    """Read and concatenate every available Parquet partition for one table."""
-    root = Path(recovery_dataset_dir) / table_name
-    if not root.exists():
-        return pd.DataFrame()
-    files = sorted(root.rglob("*.parquet"))
-    if not files:
-        return pd.DataFrame()
-    return pd.concat([pd.read_parquet(path) for path in files], axis=0, sort=False)
-
-
-def _load_partitioned_recovery(recovery_dataset_dir):
-    """Load all currently completed factor/year partitions from recovery."""
-    return {
-        name: _read_partitioned_recovery_table(recovery_dataset_dir, name)
-        for name in (
-            "predictions", "results", "diagnostics", "grid_results",
-            "param_summary", "best_params", "timing",
-        )
-    }
-
-
-def _write_grid_factor_checkpoint(
-    checkpoint_file,
-    grid_results_df,
-    group_cols,
-    metadata=None,
-):
-    """
-    Write a small, human-readable factor-level grid checkpoint.
-
-    To keep checkpoint workbooks fast and compact, the full ``grid_results``
-    table is not written to Excel. It is retained in the Parquet recovery
-    dataset. The workbook contains only ``param_summary``, ``best_params``, and
-    metadata, which are the tables normally inspected while a run is evolving.
-    """
-    if checkpoint_file is None or grid_results_df is None or grid_results_df.empty:
-        return
-
-    os.makedirs(os.path.dirname(checkpoint_file) or ".", exist_ok=True)
-    param_summary_df = _summarize_grid_results_numeric_safe(grid_results_df, group_cols)
-    best_params_df = _best_params_from_param_summary(param_summary_df)
-    metadata_df = pd.DataFrame(list((metadata or {}).items()), columns=["key", "value"])
-
-    with pd.ExcelWriter(checkpoint_file, engine="openpyxl") as writer:
-        param_summary_df.to_excel(writer, sheet_name="param_summary", index=False)
-        best_params_df.reset_index().to_excel(writer, sheet_name="best_params", index=False)
-        metadata_df.to_excel(writer, sheet_name="metadata", index=False)
-
-
-def _write_factor_review_workbook(
-    checkpoint_file,
-    predictions_df,
-    results_df,
-    param_summary_df,
-    best_params_df,
-    timing_df,
-    metadata=None,
-):
-    """
-    Write one compact Excel workbook after a factor completes validation/test.
-
-    The workbook is intended for visual inspection during a long run. It does
-    not contain full grid results or diagnostics; those are stored in Parquet.
-    """
-    if checkpoint_file is None:
-        return
-    os.makedirs(os.path.dirname(checkpoint_file) or ".", exist_ok=True)
-    metadata_df = pd.DataFrame(list((metadata or {}).items()), columns=["key", "value"])
-    with pd.ExcelWriter(checkpoint_file, engine="openpyxl") as writer:
-        predictions_df.to_excel(writer, sheet_name="predictions")
-        results_df.to_excel(writer, sheet_name="results")
-        param_summary_df.to_excel(writer, sheet_name="param_summary", index=False)
-        best_params_df.to_excel(writer, sheet_name="best_params")
-        timing_df.to_excel(writer, sheet_name="timing", index=False)
-        metadata_df.to_excel(writer, sheet_name="metadata", index=False)
-
-
-def _write_compact_recovery_workbook(
-    output_file,
-    predictions_df,
-    results_df,
-    param_summary_df,
-    best_params_df,
-    timing_df,
-    metadata=None,
-):
-    """
-    Write the compact cumulative Excel workbook.
-
-    Full ``grid_results`` and ``diagnostics`` are deliberately excluded. This
-    workbook is normally written only once at the end of the run, avoiding the
-    quadratic cost of repeatedly rewriting an ever-growing XLSX file.
-    """
-    if output_file is None:
-        return
-    os.makedirs(os.path.dirname(output_file) or ".", exist_ok=True)
-    with pd.ExcelWriter(output_file, engine="openpyxl") as writer:
-        predictions_df.to_excel(writer, sheet_name="predictions")
-        results_df.to_excel(writer, sheet_name="results")
-        param_summary_df.to_excel(writer, sheet_name="param_summary", index=False)
-        best_params_df.to_excel(writer, sheet_name="best_params")
-        timing_df.to_excel(writer, sheet_name="timing", index=False)
-        if metadata is not None:
-            pd.DataFrame([metadata]).to_excel(writer, sheet_name="metadata", index=False)
-    print(f"Compact recovery workbook saved: {output_file}")
-
-
-# ============================================================
-# 2. Unified Random Forest model: plain or weighted
-# ============================================================
-
-def fit_random_forest_factor_models(
-    ff6_df,
-    economic_variables_final,
-    factor_cols=None,
-    train_start="1978-01-01",
-    train_end="2005-12-31",
-    test_start="2006-01-01",
-    test_end="2010-12-31",
-    n_estimators=50,
-    max_depth=3,
-    min_samples_leaf=20,
-    min_samples_split=40,
-    max_features=3,
-    bootstrap=True,
-    max_samples=None,
-    oob_score=False,
-    use_distance_weights=False,
-    distance_power=2,
-    bandwidth_percentile=25,
-    half_life=None,
-    return_weight_power=0.0,
-    return_weight_epsilon=1e-8,
-    equilibrium_method="auto",
-    equilibrium_min_periods=12,
-    random_state=42,
-    n_jobs=-1,
-):
-    """
-    Fit one RandomForestRegressor per factor/target column.
-
-    Backward compatibility
-    ----------------------
-    Defaults reproduce the previous behavior:
-        return_weight_power = 0.0
-    so the return-magnitude component equals 1 and sample weights reduce to
-    the existing distance × time weighting when use_distance_weights=True.
-
-    Timing convention
-    -----------------
-    X_t predicts r_{t+1}. Internally:
-        y_forward = ff6_df.shift(-1)
-    The prediction generated using X_T is stored at T+1.
-
-    New weighting component
-    -----------------------
-    If return_weight_power=b>0, training observations receive an additional
-    return-magnitude weight:
-        w_return,i = (|z_real,i| + epsilon)^b
-    where:
-        z_real,i = (r_{i+1} - Pi_i) / sigma_i
-    and Pi_i, sigma_i are progressive historical equilibrium estimates known
-    at time i.
-
-    Returns
-    -------
-    predictions_df, results_df, diagnostics_df
-    """
-    if factor_cols is None:
-        factor_cols = list(ff6_df.columns)
-
-    econ = _month_end_index(economic_variables_final).dropna()
-    target = _month_end_index(ff6_df[factor_cols])
-
-    y_forward = target.shift(-1)
-
-    common_idx = econ.index.intersection(y_forward.index)
-    econ = econ.loc[common_idx]
-    y_forward = y_forward.loc[common_idx]
-
-    # Precompute progressive equilibrium stats and forward z_real values once.
-    z_forward, pi_df, sigma_df = compute_forward_z_scores(
-        target,
-        half_life=half_life,
-        method=equilibrium_method,
-        min_periods=equilibrium_min_periods,
-    )
-    z_forward = z_forward.reindex(common_idx)
-
-    train_start = pd.to_datetime(train_start).to_period("M").to_timestamp("M")
-    train_end = pd.to_datetime(train_end).to_period("M").to_timestamp("M")
-    test_start = pd.to_datetime(test_start).to_period("M").to_timestamp("M")
-    test_end = pd.to_datetime(test_end).to_period("M").to_timestamp("M")
-
-    train_idx = econ.index[(econ.index >= train_start) & (econ.index <= train_end)]
-    test_idx = econ.index[(econ.index >= test_start) & (econ.index <= test_end)]
-
-    predictions_df = pd.DataFrame(
-        index=test_idx + pd.offsets.MonthEnd(1),
-        columns=factor_cols,
-        dtype=float,
-    )
-
-    diagnostics_rows = []
-
-    for factor in factor_cols:
-        factor_z_forward = z_forward[factor].reindex(econ.index)
-
-        if not use_distance_weights:
-            X_train_all = econ.loc[train_idx]
-            y_train_all = y_forward.loc[train_idx, factor]
-
-            if return_weight_power and float(return_weight_power) != 0.0:
-                return_weights = (factor_z_forward.loc[train_idx].abs() + return_weight_epsilon) ** float(return_weight_power)
-            else:
-                return_weights = pd.Series(1.0, index=train_idx)
-
-            data = pd.concat(
-                [X_train_all, y_train_all.rename("y"), return_weights.rename("w")],
-                axis=1,
-            ).dropna()
-
-            if len(data) < min_samples_split:
-                continue
-
-            X_train = data[econ.columns]
-            y_train = data["y"]
-            sample_weight = data["w"] if (return_weight_power and float(return_weight_power) != 0.0) else None
-
-            model = RandomForestRegressor(
-                n_estimators=n_estimators,
-                max_depth=max_depth,
-                min_samples_leaf=min_samples_leaf,
-                min_samples_split=min_samples_split,
-                max_features=max_features,
-                bootstrap=bootstrap,
-                max_samples=max_samples,
-                oob_score=oob_score,
-                random_state=random_state,
-                n_jobs=n_jobs,
-            )
-            if sample_weight is None:
-                model.fit(X_train, y_train)
-            else:
-                model.fit(X_train, y_train, sample_weight=sample_weight)
-
-            X_test = econ.loc[test_idx]
-            pred_values = model.predict(X_test)
-            predictions_df.loc[X_test.index + pd.offsets.MonthEnd(1), factor] = pred_values
-
-            oob_value = getattr(model, "oob_score_", np.nan) if oob_score else np.nan
-            for T in X_test.index:
-                diagnostics_rows.append({
-                    "date_T": T,
-                    "predicted_return_date": T + pd.offsets.MonthEnd(1),
-                    "factor": factor,
-                    "bandwidth": np.nan,
-                    "effective_n": _effective_sample_size(data["w"]) if sample_weight is not None else np.nan,
-                    "max_weight": data["w"].max() if sample_weight is not None else np.nan,
-                    "min_weight": data["w"].min() if sample_weight is not None else np.nan,
-                    "mean_weight": data["w"].mean() if sample_weight is not None else np.nan,
-                    "mean_distance_weight": np.nan,
-                    "mean_time_weight": np.nan,
-                    "mean_return_weight": data["w"].mean() if sample_weight is not None else np.nan,
-                    "return_weight_power": return_weight_power,
-                    "equilibrium_method": equilibrium_method,
-                    "oob_score": oob_value,
-                })
-
-        else:
-            X_train_all = econ.loc[train_idx]
-
-            for T in test_idx:
-                x_T = econ.loc[T]
-
-                distances = np.sqrt(((X_train_all - x_T) ** 2).sum(axis=1))
-                bandwidth = np.percentile(distances, bandwidth_percentile)
-
-                if bandwidth <= 0 or pd.isna(bandwidth):
-                    positive_distances = distances[distances > 0]
-                    bandwidth = 1.0 if len(positive_distances) == 0 else positive_distances.median()
-
-                distance_weights = np.exp(-(distances / bandwidth) ** distance_power)
-
-                if half_life is None:
-                    time_weights = pd.Series(1.0, index=X_train_all.index)
-                else:
-                    age_months = ((T.year - X_train_all.index.year) * 12 + (T.month - X_train_all.index.month))
-                    time_weights = pd.Series(2.0 ** (-age_months / half_life), index=X_train_all.index)
-
-                if return_weight_power and float(return_weight_power) != 0.0:
-                    return_weights = (factor_z_forward.loc[train_idx].abs() + return_weight_epsilon) ** float(return_weight_power)
-                else:
-                    return_weights = pd.Series(1.0, index=X_train_all.index)
-
-                weights = distance_weights * time_weights * return_weights
-                y_train_all = y_forward.loc[train_idx, factor]
-
-                data = pd.concat(
-                    [X_train_all, y_train_all.rename("y"), weights.rename("w"),
-                     distance_weights.rename("w_distance"), time_weights.rename("w_time"),
-                     return_weights.rename("w_return")],
-                    axis=1,
-                ).dropna()
-
-                if len(data) < min_samples_split:
-                    continue
-
-                X_train = data[econ.columns]
-                y_train = data["y"]
-                sample_weight = data["w"]
-
-                model = RandomForestRegressor(
-                    n_estimators=n_estimators,
-                    max_depth=max_depth,
-                    min_samples_leaf=min_samples_leaf,
-                    min_samples_split=min_samples_split,
-                    max_features=max_features,
-                    bootstrap=bootstrap,
-                    max_samples=max_samples,
-                    oob_score=oob_score,
-                    random_state=random_state,
-                    n_jobs=n_jobs,
-                )
-
-                model.fit(X_train, y_train, sample_weight=sample_weight)
-
-                pred = model.predict(pd.DataFrame([x_T], columns=econ.columns))[0]
-                prediction_date = T + pd.offsets.MonthEnd(1)
-                predictions_df.loc[prediction_date, factor] = pred
-
-                diagnostics_rows.append({
-                    "date_T": T,
-                    "predicted_return_date": prediction_date,
-                    "factor": factor,
-                    "bandwidth": bandwidth,
-                    "effective_n": _effective_sample_size(sample_weight),
-                    "max_weight": sample_weight.max(),
-                    "min_weight": sample_weight.min(),
-                    "mean_weight": sample_weight.mean(),
-                    "mean_distance_weight": data["w_distance"].mean(),
-                    "mean_time_weight": data["w_time"].mean(),
-                    "mean_return_weight": data["w_return"].mean(),
-                    "return_weight_power": return_weight_power,
-                    "equilibrium_method": equilibrium_method,
-                    "oob_score": getattr(model, "oob_score_", np.nan) if oob_score else np.nan,
-                })
-
-    diagnostics_df = pd.DataFrame(diagnostics_rows)
-    if diagnostics_df.empty:
-        diagnostics_df = pd.DataFrame(columns=[
-            "date_T", "predicted_return_date", "factor", "bandwidth", "effective_n",
-            "max_weight", "min_weight", "mean_weight", "mean_distance_weight",
-            "mean_time_weight", "mean_return_weight", "return_weight_power",
-            "equilibrium_method", "oob_score",
-        ])
-
-    results_rows = []
-
-    for factor in factor_cols:
-        y_pred = predictions_df[factor].dropna()
-        y_real = target[factor].copy()
-        metrics = compute_rf_forecast_metrics(
-            y_pred,
-            y_real,
-            pi=pi_df[factor],
-            sigma=sigma_df[factor],
-            prefix="test_",
-        )
-        factor_diag = diagnostics_df[diagnostics_df["factor"] == factor]
-
-        row = {
-            "factor": factor,
-            "model_type": "RandomForestRegressor",
-            "train_n": len(train_idx),
-            "n_estimators": n_estimators,
-            "max_depth": max_depth,
-            "min_samples_leaf": min_samples_leaf,
-            "min_samples_split": min_samples_split,
-            "max_features": max_features,
-            "bootstrap": bootstrap,
-            "max_samples": max_samples,
-            "oob_score_enabled": oob_score,
-            "oob_score": factor_diag["oob_score"].mean() if len(factor_diag) and "oob_score" in factor_diag else np.nan,
-            "n_jobs": n_jobs,
-            "use_distance_weights": use_distance_weights,
-            "distance_power": distance_power if use_distance_weights else np.nan,
-            "bandwidth_percentile": bandwidth_percentile if use_distance_weights else np.nan,
-            "half_life": half_life,
-            "return_weight_power": return_weight_power,
-            "return_weight_epsilon": return_weight_epsilon,
-            "equilibrium_method": equilibrium_method,
-            "equilibrium_min_periods": equilibrium_min_periods,
-            "bandwidth": factor_diag["bandwidth"].mean() if len(factor_diag) else np.nan,
-            "effective_n": factor_diag["effective_n"].mean() if len(factor_diag) else np.nan,
-            "max_weight": factor_diag["max_weight"].mean() if len(factor_diag) else np.nan,
-            "min_weight": factor_diag["min_weight"].mean() if len(factor_diag) else np.nan,
-            "mean_weight": factor_diag["mean_weight"].mean() if len(factor_diag) else np.nan,
-            "mean_distance_weight": factor_diag["mean_distance_weight"].mean() if len(factor_diag) and "mean_distance_weight" in factor_diag else np.nan,
-            "mean_time_weight": factor_diag["mean_time_weight"].mean() if len(factor_diag) and "mean_time_weight" in factor_diag else np.nan,
-            "mean_return_weight": factor_diag["mean_return_weight"].mean() if len(factor_diag) and "mean_return_weight" in factor_diag else np.nan,
-        }
-        row.update(metrics)
-        # Backward-compatible aliases expected by earlier notebooks.
-        row["test_n"] = row.get("test_n", metrics.get("test_n", np.nan))
-        results_rows.append(row)
-
-    results_df = pd.DataFrame(results_rows).set_index("factor")
-    return predictions_df, results_df, diagnostics_df
-
-
-# ============================================================
-# 3. Rolling validation grid search
-# ============================================================
-
-def rolling_random_forest_ic_grid_search(
-    ff6_df,
-    economic_variables_final,
-    factor_cols=None,
-    windows=None,
-    n_estimators_grid=(50,),
-    max_depth_grid=(3,),
-    min_samples_leaf_grid=(10, 20, 30),
-    min_samples_split_grid=(40,),
-    max_features_grid=(2, 3, 4),
-    bootstrap_grid=(True,),
-    max_samples_grid=(None,),
-    oob_score_grid=(False,),
-    bandwidth_percentile_grid=(20, 30),
-    distance_power_grid=(2,),
-    use_distance_weights_grid=(True,),
-    return_weight_power_grid=(0.0,),
-    return_weight_epsilon=1e-8,
-    equilibrium_method="auto",
-    equilibrium_min_periods=12,
-    objective="mse",
-    objective_simplex_n=4,
-    objective_partition_n=None,
-    objective_weights_grid=None,
-    half_life=None,
-    random_state=42,
-    n_jobs=-1,
-    verbose=True,
-    factor_recovery_file=None,
-    factor_recovery_metadata=None,
-):
-    """
-    Grid search over Random Forest parameters using rolling validation windows.
-
-    Backward compatibility
-    ----------------------
-    Existing calls with objective='mse', 'ic', 'abs_ic', or 'r2' continue to
-    work. New BL-style objectives can be requested by passing a list, e.g.:
-
-        objective=['ic_z', 'da_centered', 'dp_bl']
-        objective_simplex_n=4
-
-    This creates all non-negative coefficient combinations on the simplex
-    using step 1/n and evaluates:
-
-        J = a*IC_z + b*DA_centered + c*DP_BL
-
-    Parameter scan parallelization
-    ------------------------------
-    n_jobs controls the hyperparameter-grid parallelism in this function.
-    To avoid nested parallelism, each individual RandomForestRegressor is fit
-    with n_jobs=1 whenever the grid search itself runs in parallel.
-
-    Factor-level recovery
-    ---------------------
-    If factor_recovery_file is supplied, a lightweight checkpoint workbook is
-    written after each factor finishes. This workbook contains grid_results,
-    param_summary, best_params, and metadata for the factors completed so far.
-
-    Returns
-    -------
-    grid_results_df, param_summary_df, best_params_df
-    """
-    if factor_cols is None:
-        factor_cols = list(ff6_df.columns)
-
-    if windows is None:
-        windows = [{
-            "train_start": "1978-01-01",
-            "train_end": "1995-12-31",
-            "test_start": "1996-01-01",
-            "test_end": "2000-12-31",
-        }]
-
-    objective_grid, objective_metric_names = _build_objective_weight_grid(
-        objective,
-        objective_simplex_n=objective_simplex_n,
-        objective_weights_grid=objective_weights_grid,
-        objective_partition_n=objective_partition_n,
-    )
-
-    param_grid = list(product(
-        n_estimators_grid,
-        max_depth_grid,
-        min_samples_leaf_grid,
-        min_samples_split_grid,
-        max_features_grid,
-        bootstrap_grid,
-        max_samples_grid,
-        oob_score_grid,
-        use_distance_weights_grid,
-        bandwidth_percentile_grid,
-        distance_power_grid,
-        return_weight_power_grid,
-    ))
-
-    rf_n_jobs = 1 if n_jobs != 1 else 1
-    # If user explicitly asks serial n_jobs=1, keep RF also serial for determinism.
-    # If n_jobs=-1 or >1, parallelize the parameter grid and avoid nested RF parallelism.
-
-    rows = []
-    total_start = time.perf_counter()
-
-    for factor in factor_cols:
-        factor_start = time.perf_counter()
-        if verbose:
-            print("\n" + "=" * 80)
-            print(f"FACTOR: {factor}")
-            print(f"Parameter settings: {len(param_grid)} | objective lattice: {len(objective_grid)}")
-            print("=" * 80)
-
-        def run_one_param(param_tuple):
-            (
-                n_estimators,
-                max_depth,
-                min_samples_leaf,
-                min_samples_split,
-                max_features,
-                bootstrap,
-                max_samples,
-                oob_score,
-                use_distance_weights,
-                bandwidth_percentile,
-                distance_power,
-                return_weight_power,
-            ) = param_tuple
-
-            if oob_score and not bootstrap:
-                return []
-
-            local_rows = []
-            for w_i, window in enumerate(windows):
-                preds, summary_df, diag_df = fit_random_forest_factor_models(
-                    ff6_df=ff6_df,
-                    economic_variables_final=economic_variables_final,
-                    factor_cols=[factor],
-                    train_start=window["train_start"],
-                    train_end=window["train_end"],
-                    test_start=window["test_start"],
-                    test_end=window["test_end"],
-                    n_estimators=n_estimators,
-                    max_depth=max_depth,
-                    min_samples_leaf=min_samples_leaf,
-                    min_samples_split=min_samples_split,
-                    max_features=max_features,
-                    bootstrap=bootstrap,
-                    max_samples=max_samples,
-                    oob_score=oob_score,
-                    use_distance_weights=use_distance_weights,
-                    bandwidth_percentile=bandwidth_percentile,
-                    half_life=half_life,
-                    distance_power=distance_power,
-                    return_weight_power=return_weight_power,
-                    return_weight_epsilon=return_weight_epsilon,
-                    equilibrium_method=equilibrium_method,
-                    equilibrium_min_periods=equilibrium_min_periods,
-                    random_state=random_state,
-                    n_jobs=rf_n_jobs,
-                )
-
-                base = {
-                    "factor": factor,
-                    "window": w_i,
-                    "train_start": window["train_start"],
-                    "train_end": window["train_end"],
-                    "test_start": window["test_start"],
-                    "test_end": window["test_end"],
-                    "model_type": "RandomForestRegressor",
-                    "n_estimators": n_estimators,
-                    "max_depth": max_depth,
-                    "min_samples_leaf": min_samples_leaf,
-                    "min_samples_split": min_samples_split,
-                    "max_features": max_features,
-                    "bootstrap": bootstrap,
-                    "max_samples": max_samples,
-                    "oob_score_enabled": oob_score,
-                    "use_distance_weights": use_distance_weights,
-                    "bandwidth_percentile": bandwidth_percentile,
-                    "distance_power": distance_power,
-                    "return_weight_power": return_weight_power,
-                    "return_weight_epsilon": return_weight_epsilon,
-                    "equilibrium_method": equilibrium_method,
-                    "equilibrium_min_periods": equilibrium_min_periods,
-                }
-
-                if factor in summary_df.index:
-                    metrics = summary_df.loc[factor].to_dict()
-                    for k, v in metrics.items():
-                        if k.startswith("test_"):
-                            base[k] = v
-                    base["effective_n"] = metrics.get("effective_n", np.nan)
-                    base["mean_weight"] = metrics.get("mean_weight", np.nan)
-                    base["mean_return_weight"] = metrics.get("mean_return_weight", np.nan)
-                else:
-                    for m in ["test_n", "test_mse", "test_rmse", "test_r2", "test_ic", "test_ic_z", "test_abs_ic_z", "test_da", "test_da_centered", "test_dp_bl", "test_mse_z", "test_rmse_z"]:
-                        base[m] = np.nan
-
-                for obj_i, obj_weights in enumerate(objective_grid):
-                    row = dict(base)
-                    row["objective_combo_id"] = obj_i
-                    row["objective_label"] = obj_weights["objective_label"]
-                    for metric in objective_metric_names:
-                        row[f"objective_weight_{metric}"] = obj_weights[metric]
-                    row["score"] = compute_objective_score(base, obj_weights, objective_metric_names, prefix="test_")
-                    local_rows.append(row)
-
-            return local_rows
-
-        if n_jobs == 1:
-            factor_rows_nested = [run_one_param(p) for p in param_grid]
-        else:
-            factor_rows_nested = Parallel(n_jobs=n_jobs, backend="loky", verbose=0)(
-                delayed(run_one_param)(p) for p in param_grid
-            )
-
-        factor_rows = [row for sub in factor_rows_nested for row in sub]
-        rows.extend(factor_rows)
-
-        if verbose:
-            factor_elapsed = time.perf_counter() - factor_start
-            print(f"Finished factor {factor}: {len(factor_rows)} rows in {factor_elapsed:.1f}s")
-            obj_counts = pd.DataFrame(factor_rows).groupby("objective_combo_id")["score"].count() if factor_rows else pd.Series(dtype=int)
-            for obj_i, obj_weights in enumerate(objective_grid):
-                print(
-                    f"  Objective lattice {obj_i + 1}/{len(objective_grid)} "
-                    f"[{obj_weights['objective_label']}]: completed "
-                    f"{int(obj_counts.get(obj_i, 0))} window/parameter scores"
-                )
-
-        # Lightweight recovery after each completed factor.
-        if factor_recovery_file is not None:
-            checkpoint_metadata = {
-                "last_completed_factor": factor,
-                "completed_factor_count": len(set([r["factor"] for r in rows])) if rows else 0,
-                "objective": str(objective),
-                "objective_simplex_n": objective_simplex_n,
-                "half_life": half_life,
-            }
-            if factor_recovery_metadata is not None:
-                checkpoint_metadata.update(factor_recovery_metadata)
-            _write_grid_factor_checkpoint(
-                checkpoint_file=factor_recovery_file,
-                grid_results_df=pd.DataFrame(rows),
-                group_cols=[
-                    "factor",
-                    "objective_combo_id",
-                    "objective_label",
-                    *[f"objective_weight_{m}" for m in objective_metric_names],
-                    "n_estimators",
-                    "max_depth",
-                    "min_samples_leaf",
-                    "min_samples_split",
-                    "max_features",
-                    "bootstrap",
-                    "max_samples",
-                    "oob_score_enabled",
-                    "use_distance_weights",
-                    "bandwidth_percentile",
-                    "distance_power",
-                    "return_weight_power",
-                    "return_weight_epsilon",
-                    "equilibrium_method",
-                    "equilibrium_min_periods",
-                ],
-                metadata=checkpoint_metadata,
-            )
-            if verbose:
-                print(f"  Wrote factor-level grid checkpoint: {factor_recovery_file}")
-
-    grid_results_df = pd.DataFrame(rows)
-
-    group_cols = [
-        "factor",
-        "objective_combo_id",
-        "objective_label",
-        *[f"objective_weight_{m}" for m in objective_metric_names],
-        "n_estimators",
-        "max_depth",
-        "min_samples_leaf",
-        "min_samples_split",
-        "max_features",
-        "bootstrap",
-        "max_samples",
-        "oob_score_enabled",
-        "use_distance_weights",
-        "bandwidth_percentile",
-        "distance_power",
-        "return_weight_power",
-        "return_weight_epsilon",
-        "equilibrium_method",
-        "equilibrium_min_periods",
-    ]
-
-    param_summary_df = _summarize_grid_results_numeric_safe(grid_results_df, group_cols)
-    best_params_df = _best_params_from_param_summary(param_summary_df)
-
-    if verbose:
-        total_elapsed = time.perf_counter() - total_start
-        print("\n" + "=" * 80)
-        print(f"Completed RF grid search in {total_elapsed:.1f}s")
-        print("=" * 80)
-
-    return grid_results_df, param_summary_df, best_params_df
-
-
-# ============================================================
-# 4. Fit best parameters out-of-sample
-# ============================================================
-
-def fit_best_random_forests_from_grid(
-    ff6_df,
-    economic_variables_final,
-    best_params_df,
-    final_train_start="1978-01-01",
-    final_train_end="2010-12-31",
-    final_test_start="2011-01-01",
-    final_test_end="2025-12-31",
-    half_life=None,
-    random_state=42,
-    n_jobs=-1,
-):
-    """
-    Fit final Random Forests using factor-specific best parameters.
-
-    The returned results include all raw and BL/equilibrium-relative metrics
-    computed on the final test period. If the selected parameter row contains
-    objective weights, the corresponding test objective value is also reported.
-    """
-    all_preds = []
-    all_results = []
-    all_diag = []
-
-    for factor, row in best_params_df.iterrows():
-        preds, results, diag = fit_random_forest_factor_models(
-            ff6_df=ff6_df,
-            economic_variables_final=economic_variables_final,
-            factor_cols=[factor],
-            train_start=final_train_start,
-            train_end=final_train_end,
-            test_start=final_test_start,
-            test_end=final_test_end,
-            n_estimators=int(row["n_estimators"]),
-            max_depth=None if pd.isna(row["max_depth"]) else int(row["max_depth"]),
-            min_samples_leaf=int(row["min_samples_leaf"]),
-            min_samples_split=int(row["min_samples_split"]),
-            max_features=row["max_features"],
-            bootstrap=bool(row["bootstrap"]),
-            max_samples=None if pd.isna(row["max_samples"]) else row["max_samples"],
-            oob_score=bool(row.get("oob_score_enabled", False)),
-            use_distance_weights=bool(row["use_distance_weights"]),
-            bandwidth_percentile=float(row["bandwidth_percentile"]),
-            distance_power=float(row["distance_power"]),
-            half_life=half_life,
-            return_weight_power=float(row.get("return_weight_power", 0.0)),
-            return_weight_epsilon=float(row.get("return_weight_epsilon", 1e-8)),
-            equilibrium_method=row.get("equilibrium_method", "auto"),
-            equilibrium_min_periods=int(row.get("equilibrium_min_periods", 12)),
-            random_state=random_state,
-            n_jobs=n_jobs,
-        )
-
-        # Carry selected objective metadata into the final test results.
-        results = results.copy()
-        obj_weight_cols = [c for c in row.index if str(c).startswith("objective_weight_")]
-        metric_names = [c.replace("objective_weight_", "") for c in obj_weight_cols]
-        if obj_weight_cols:
-            objective_weights = {m: row[f"objective_weight_{m}"] for m in metric_names}
-            for m in metric_names:
-                results[f"objective_weight_{m}"] = objective_weights[m]
-            results["objective_combo_id"] = row.get("objective_combo_id", np.nan)
-            results["objective_label"] = row.get("objective_label", "")
-            for idx in results.index:
-                results.loc[idx, "test_objective"] = compute_objective_score(
-                    results.loc[idx].to_dict(),
-                    objective_weights,
-                    metric_names,
-                    prefix="test_",
-                )
-        else:
-            results["test_objective"] = np.nan
-
-        all_preds.append(preds)
-        all_results.append(results)
-        all_diag.append(diag)
-
-    predicted_df = pd.concat(all_preds, axis=1).sort_index()
-    results_df = pd.concat(all_results, axis=0).sort_index()
-    diag_df = pd.concat(all_diag, axis=0, ignore_index=True)
-
-    return predicted_df, results_df, diag_df
-# ============================================================
-# 4. Yearly walk-forward grid search with timing logs
-# ============================================================
-
-import ast
-
-def _normalize_recovered_factor_year_df(df):
-    """
-    Convert recovered factor/year outputs back to the internal working format:
-        index = factor
-        final_test_year = column
-
-    Handles both proper MultiIndex recovery and accidental tuple/string factor labels.
-    """
-    if df is None or df.empty:
-        return df
-
-    out = df.copy()
-
-    if isinstance(out.index, pd.MultiIndex):
-        out = out.reset_index()
-    elif not isinstance(out.index, pd.RangeIndex):
-        out = out.reset_index()
-
-    if "index" in out.columns and "factor" not in out.columns:
-        out = out.rename(columns={"index": "factor"})
-
-    if "level_0" in out.columns and "factor" not in out.columns:
-        out = out.rename(columns={"level_0": "factor"})
-
-    if "level_1" in out.columns and "final_test_year" not in out.columns:
-        out = out.rename(columns={"level_1": "final_test_year"})
-
-    def parse_factor_year(x):
-        if isinstance(x, tuple) and len(x) == 2:
-            return x[0], x[1]
-
-        if isinstance(x, str) and x.startswith("("):
-            try:
-                v = ast.literal_eval(x)
-                if isinstance(v, tuple) and len(v) == 2:
-                    return v[0], v[1]
-            except Exception:
-                pass
-
-        return x, np.nan
-
-    if "factor" in out.columns and "final_test_year" in out.columns:
-        mask = out["final_test_year"].isna()
-        if mask.any():
-            parsed = out.loc[mask, "factor"].map(parse_factor_year)
-            out.loc[mask, "factor"] = parsed.map(lambda x: x[0])
-            out.loc[mask, "final_test_year"] = parsed.map(lambda x: x[1])
-
-    return out.set_index("factor")
-
-
-
-def yearly_walk_forward_random_forest_grid_search_timed_recoverable(
-    ff6_target_df,
-    economic_variables_final,
-    first_validation_year=1997,
-    last_validation_year=None,
-    validation_window_years=1,
-    train_start="1978-01-01",
-    factor_cols=None,
-    grid_kwargs=None,
-    half_life=None,
-    recovery=False,
-    recovery_file=None,
-    recovery_metadata=None,
-    save_recovery_after_each_factor=True,
-    recovery_dataset_dir=None,
-    write_factor_excel_checkpoints=True,
-    write_compact_excel_during_run=False,
-    write_compact_excel_at_end=True,
-    parquet_compression="snappy",
-):
-    """
-    Yearly walk-forward Random Forest estimation with incremental recovery.
-
-    Recovery architecture
-    ---------------------
-    After each factor completes validation and final test fitting, the function
-    writes independent Parquet files for predictions, results, diagnostics,
-    grid results, parameter summaries, best parameters, and timing. Previous
-    factor/year files are not rewritten.
-
-    A small Excel review workbook may also be written for each factor. It
-    contains predictions, final results, parameter summary, best parameters,
-    timing, and metadata, but excludes the large grid-results and diagnostics
-    tables.
-
-    The cumulative Excel workbook specified by ``recovery_file`` is not
-    rewritten after every factor by default. A compact version excluding grid
-    results and diagnostics is written once at the end of the run. Set
-    ``write_compact_excel_during_run=True`` only when cumulative Excel snapshots
-    are specifically required.
-
-    Parquet dependency
-    ------------------
-    Incremental recovery requires ``pyarrow`` or ``fastparquet``. The function
-    checks for an engine only when recovery is enabled.
-
-    Backward compatibility
-    ----------------------
-    If no partitioned dataset exists but a legacy recovery workbook exists,
-    the old workbook is loaded once through ``read_walkforward_recovery_workbook``.
-    Subsequent checkpoints use the new partitioned format.
-    """
-    target = _month_end_index(ff6_target_df)
-    factor_cols = list(target.columns) if factor_cols is None else list(factor_cols)
-
-    if last_validation_year is None:
-        last_validation_year = target.index.max().year - validation_window_years
-    grid_kwargs = {} if grid_kwargs is None else grid_kwargs
-
-    if recovery_dataset_dir is None and recovery_file is not None:
-        base, _ = os.path.splitext(recovery_file)
-        recovery_dataset_dir = base + "_dataset"
-    if recovery_dataset_dir is None:
-        recovery_dataset_dir = "rf_recovery_dataset"
-
-    factor_checkpoint_dir = os.path.join(recovery_dataset_dir, "excel_checkpoints")
-    if recovery:
-        _require_parquet_engine()
-        os.makedirs(recovery_dataset_dir, exist_ok=True)
-
-    all_predictions, all_results, all_diag = [], [], []
-    all_grid_results, all_param_summary, all_best_params = [], [], []
-    timing_rows = []
-
-    def _combine_predictions(frames):
-        valid = [x for x in frames if x is not None and not x.empty]
-        if not valid:
-            return pd.DataFrame()
-        return pd.concat(valid, axis=0, sort=False).sort_index().groupby(level=0).first()
-
-    def _combine_results(frames):
-        valid = [x for x in frames if x is not None and not x.empty]
-        if not valid:
-            return pd.DataFrame()
-        out = pd.concat(valid, axis=0, sort=False)
-        if isinstance(out.index, pd.MultiIndex) and list(out.index.names)[:2] == ["factor", "final_test_year"]:
-            return out[~out.index.duplicated(keep="last")].sort_index()
-        return (
-            out.reset_index().rename(columns={"index": "factor"})
-            .drop_duplicates(subset=["factor", "final_test_year"], keep="last")
-            .sort_values(["factor", "final_test_year"])
-            .set_index(["factor", "final_test_year"])
-        )
-
-    def _combine_best_params(frames):
-        return _combine_results(frames)
-
-    def _current_cumulative_outputs():
-        predictions = _combine_predictions(all_predictions)
-        results = _combine_results(all_results)
-        diagnostics = pd.concat([x for x in all_diag if x is not None and not x.empty], ignore_index=True) if all_diag else pd.DataFrame()
-        grid_results = pd.concat([x for x in all_grid_results if x is not None and not x.empty], ignore_index=True) if all_grid_results else pd.DataFrame()
-        param_summary = pd.concat([x for x in all_param_summary if x is not None and not x.empty], ignore_index=True) if all_param_summary else pd.DataFrame()
-        best_params = _combine_best_params(all_best_params)
-        timing = pd.DataFrame(timing_rows)
-        return predictions, results, diagnostics, grid_results, param_summary, best_params, timing
-
-    completed_pairs = set()
-    start_validation_year = first_validation_year
-
-    # Prefer partitioned recovery. Fall back to the old workbook only when the
-    # new dataset has not yet been created.
-    if recovery and os.path.isdir(recovery_dataset_dir) and any(Path(recovery_dataset_dir).rglob("*.parquet")):
-        print(f"Loading partitioned recovery dataset: {recovery_dataset_dir}")
-        recovered = _load_partitioned_recovery(recovery_dataset_dir)
-        all_predictions.append(recovered["predictions"])
-        all_results.append(recovered["results"])
-        all_diag.append(recovered["diagnostics"])
-        all_grid_results.append(recovered["grid_results"])
-        all_param_summary.append(recovered["param_summary"])
-        all_best_params.append(recovered["best_params"])
-        if not recovered["timing"].empty:
-            timing_rows.extend(recovered["timing"].reset_index(drop=True).to_dict("records"))
-    elif recovery and recovery_file is not None and os.path.exists(recovery_file):
-        print(f"Loading legacy recovery workbook once: {recovery_file}")
-        recovered_tuple = read_walkforward_recovery_workbook(recovery_file)
-        recovered_predictions, recovered_results, recovered_diag, recovered_grid_results, recovered_param_summary, recovered_best_params, recovered_timing, _ = recovered_tuple
-        recovered_results = _normalize_recovered_factor_year_df(recovered_results)
-        recovered_best_params = _normalize_recovered_factor_year_df(recovered_best_params)
-        all_predictions.append(recovered_predictions)
-        all_results.append(recovered_results)
-        all_diag.append(recovered_diag)
-        all_grid_results.append(recovered_grid_results)
-        all_param_summary.append(recovered_param_summary)
-        all_best_params.append(recovered_best_params)
-        if recovered_timing is not None and not recovered_timing.empty:
-            timing_rows.extend(recovered_timing.to_dict("records"))
-
-    recovered_results_cum = _combine_results(all_results)
-    if recovered_results_cum is not None and not recovered_results_cum.empty:
-        tmp = recovered_results_cum.reset_index()
-        for _, row in tmp[["factor", "final_test_year"]].dropna().iterrows():
-            completed_pairs.add((str(row["factor"]), int(row["final_test_year"])))
-
-    for y in range(first_validation_year, last_validation_year + 1):
-        final_y = y + validation_window_years
-        done = {f for f, fy in completed_pairs if fy == final_y}
-        if set(map(str, factor_cols)).issubset(done):
-            start_validation_year = y + 1
-        else:
-            start_validation_year = y
-            break
-
-    if completed_pairs:
-        print(f"Recovered {len(completed_pairs)} factor/test-year units; resuming at validation year {start_validation_year}.")
-
-    total_start = time.perf_counter()
-
-    for validation_year in range(start_validation_year, last_validation_year + 1):
-        year_start = time.perf_counter()
-        validation_end_year = validation_year + validation_window_years - 1
-        final_test_year = validation_end_year + 1
-        print("\n" + "=" * 100)
-        print(f"VALIDATION YEAR: {validation_year} | FINAL TEST YEAR: {final_test_year}")
-        print("=" * 100)
-
-        windows = [{
-            "train_start": train_start,
-            "train_end": f"{validation_year - 1}-12-31",
-            "test_start": f"{validation_year}-01-01",
-            "test_end": f"{validation_end_year}-12-31",
-        }]
-
-        for factor in factor_cols:
-            pair_key = (str(factor), int(final_test_year))
-            if pair_key in completed_pairs:
-                print(f"Skipping {factor}, final test year {final_test_year}: already recovered.")
-                continue
-
-            factor_start = time.perf_counter()
-            print("\n" + "-" * 100)
-            print(f"FACTOR {factor} | VALIDATION YEAR {validation_year} | FINAL TEST YEAR {final_test_year}")
-            print("-" * 100)
-
-            grid_checkpoint_file = None
-            if recovery and write_factor_excel_checkpoints:
-                grid_checkpoint_file = os.path.join(
-                    factor_checkpoint_dir,
-                    f"validation_{validation_year}",
-                    f"{_safe_path_component(factor)}_grid_summary.xlsx",
-                )
-
-            grid_start = time.perf_counter()
-            grid_results_df, param_summary_df, best_params_df = rolling_random_forest_ic_grid_search(
-                ff6_df=target,
-                economic_variables_final=economic_variables_final,
-                factor_cols=[factor],
-                windows=windows,
-                half_life=half_life,
-                factor_recovery_file=grid_checkpoint_file,
-                factor_recovery_metadata={
-                    "validation_year": validation_year,
-                    "validation_end_year": validation_end_year,
-                    "final_test_year": final_test_year,
-                    "train_start": train_start,
-                    "factor": factor,
-                },
-                **grid_kwargs,
-            )
-            grid_elapsed = time.perf_counter() - grid_start
-
-            fit_start = time.perf_counter()
-            predicted_df, results_df, diag_df = fit_best_random_forests_from_grid(
-                ff6_df=target,
-                economic_variables_final=economic_variables_final,
-                best_params_df=best_params_df,
-                final_train_start=train_start,
-                final_train_end=f"{validation_end_year}-12-31",
-                final_test_start=f"{final_test_year}-01-01",
-                final_test_end=f"{final_test_year}-12-31",
-                half_life=half_life,
-                random_state=grid_kwargs.get("random_state", 42),
-                n_jobs=grid_kwargs.get("n_jobs", -1),
-            )
-            fit_elapsed = time.perf_counter() - fit_start
-
-            results_df = results_df.copy()
-            results_df["validation_year"] = validation_year
-            results_df["final_test_year"] = final_test_year
-            results_df["final_test_end"] = pd.Timestamp(f"{final_test_year}-12-31")
-            diag_df = diag_df.assign(validation_year=validation_year, final_test_year=final_test_year)
-            grid_results_df = grid_results_df.assign(validation_year=validation_year, final_test_year=final_test_year)
-            param_summary_df = param_summary_df.assign(validation_year=validation_year, final_test_year=final_test_year)
-            best_params_df = best_params_df.assign(validation_year=validation_year, final_test_year=final_test_year)
-
-            validation_cols = {"avg_score": "validation_score", "n_windows": "validation_n_windows"}
-            for col in best_params_df.columns:
-                if str(col).startswith("avg_") and col not in validation_cols:
-                    validation_cols[col] = "validation_" + str(col).replace("avg_", "")
-            available = [c for c in validation_cols if c in best_params_df.columns]
-            results_df = results_df.join(best_params_df[available].rename(columns={c: validation_cols[c] for c in available}), how="left")
-
-            factor_elapsed = time.perf_counter() - factor_start
-            timing_factor = pd.DataFrame([{
-                "validation_year": validation_year,
-                "final_test_year": final_test_year,
-                "factor": factor,
-                "grid_elapsed_sec": grid_elapsed,
-                "fit_elapsed_sec": fit_elapsed,
-                "factor_elapsed_sec": factor_elapsed,
-            }])
-            timing_rows.extend(timing_factor.to_dict("records"))
-
-            all_predictions.append(predicted_df)
-            all_results.append(results_df)
-            all_diag.append(diag_df)
-            all_grid_results.append(grid_results_df)
-            all_param_summary.append(param_summary_df)
-            all_best_params.append(best_params_df)
-            completed_pairs.add(pair_key)
-
-            metadata = {
-                "model_type": "RandomForestRegressor",
-                "first_validation_year": first_validation_year,
-                "last_validation_year": last_validation_year,
-                "train_start": train_start,
-                "half_life": half_life,
-            }
-            if recovery_metadata:
-                metadata.update(recovery_metadata)
-
-            if recovery and save_recovery_after_each_factor:
-                _write_factor_parquet_recovery(
-                    recovery_dataset_dir=recovery_dataset_dir,
-                    validation_year=validation_year,
-                    final_test_year=final_test_year,
-                    factor=factor,
-                    predictions_df=predicted_df,
-                    results_df=results_df,
-                    diag_df=diag_df,
-                    grid_results_df=grid_results_df,
-                    param_summary_df=param_summary_df,
-                    best_params_df=best_params_df,
-                    timing_df=timing_factor,
-                    metadata=metadata,
-                    compression=parquet_compression,
-                )
-                print(f"Saved incremental Parquet recovery for {factor}, test year {final_test_year}.")
-
-            if recovery and write_factor_excel_checkpoints:
-                factor_review_file = os.path.join(
-                    factor_checkpoint_dir,
-                    f"validation_{validation_year}",
-                    f"{_safe_path_component(factor)}_completed.xlsx",
-                )
-                _write_factor_review_workbook(
-                    factor_review_file,
-                    predicted_df,
-                    results_df,
-                    param_summary_df,
-                    best_params_df,
-                    timing_factor,
-                    metadata={**metadata, "validation_year": validation_year, "final_test_year": final_test_year, "factor": factor},
-                )
-
-            if recovery and write_compact_excel_during_run and recovery_file is not None:
-                cum = _current_cumulative_outputs()
-                _write_compact_recovery_workbook(
-                    recovery_file, cum[0], cum[1], cum[4], cum[5], cum[6], metadata,
-                )
-
-            print(f"Completed {factor} in {factor_elapsed:.1f}s (grid {grid_elapsed:.1f}s, fit {fit_elapsed:.1f}s)")
-
-        print(f"Completed validation year {validation_year} in {time.perf_counter() - year_start:.1f}s")
-
-    total_elapsed = time.perf_counter() - total_start
-    predictions_df, results_df, diag_df, grid_results_df, param_summary_df, best_params_df, timing_df = _current_cumulative_outputs()
-    timing_df["total_elapsed_sec_this_session"] = total_elapsed
-
-    if recovery and write_compact_excel_at_end and recovery_file is not None:
-        final_metadata = {
-            "model_type": "RandomForestRegressor",
-            "first_validation_year": first_validation_year,
-            "last_validation_year": last_validation_year,
-            "train_start": train_start,
-            "half_life": half_life,
-            "recovery_dataset_dir": recovery_dataset_dir,
-            "grid_results_storage": "Parquet only",
-            "diagnostics_storage": "Parquet only",
-        }
-        if recovery_metadata:
-            final_metadata.update(recovery_metadata)
-        _write_compact_recovery_workbook(
-            recovery_file,
-            predictions_df,
-            results_df,
-            param_summary_df,
-            best_params_df,
-            timing_df,
-            final_metadata,
-        )
-
-    print("\n" + "=" * 100)
-    print(f"TOTAL ELAPSED TIME THIS SESSION: {total_elapsed:.1f}s")
-    print("=" * 100)
-    return predictions_df, results_df, diag_df, grid_results_df, param_summary_df, best_params_df, timing_df
-
-
-# ============================================================
-# 5. Wrapper over multiple half-lives
-# ============================================================
-
-def run_random_forest_walkforward_for_half_lives(
-    ff6_df_rel,
-    economic_variables_final,
-    half_lives,
-    first_validation_year=1997,
-    last_validation_year=None,
-    validation_window_years=1,
-    train_start="1978-01-01",
-    factor_cols=None,
-    min_periods=12,
-    grid_kwargs=None,
-    recovery=False,
-    recovery_dir="rf_recovery",
-):
-    """
-    Run yearly walk-forward Random Forest grid search for multiple
-    time-decay weighting schemes.
-    
-    The prediction target is always the raw one-month-ahead factor return:
-    
-        X_t -> r_{t+1}
-    
-    where:
-        X_t      = economic variables observed at month t
-        r_{t+1}  = realized raw factor return (or spread return) at month t+1
-    
-    The half-life parameter no longer defines the prediction target.
-    Instead, it controls the exponential time-decay applied to the
-    training sample weights.
-    
-    For each half-life:
-    
-        half_life = None
-            No time decay is applied. Training observations are weighted
-            only according to economic similarity.
-    
-        half_life = H
-            Training observations are weighted by the product of:
-    
-                • economic similarity weight
-                • exponential time-decay weight with half-life H months
-    
-            Specifically,
-    
-                w_i =
-                    exp(-(d_i / h)^p)
-                    ×
-                    2^(-Δt_i / H)
-    
-            where
-    
-                d_i   = economic distance between the current month and
-                        historical observation i,
-    
-                h     = bandwidth determined from the chosen
-                        distance percentile,
-    
-                p     = distance_power,
-    
-                Δt_i  = age of the historical observation in months.
-    
-    This procedure allows the model to learn from all historical data
-    while giving greater importance to observations that are both
-    economically similar and more recent.
-
-    Returns
-    -------
-    results_by_half_life : dict
-        Dictionary keyed by half-life label. Each entry contains target_df,
-        predictions, results, diagnostics, grid_results, param_summary,
-        best_params, and timing.
-
-    combined_results_df : DataFrame
-        Summary results across all half-lives.
-
-    combined_predictions_df : DataFrame
-        Predictions across all half-lives with MultiIndex columns:
-        half_life_label, factor.
-    """
-    results_by_half_life = {}
-    combined_results = []
-    combined_predictions = []
-
-    grand_start = time.perf_counter()
-
-    for half_life in half_lives:
-        if half_life is None:
-            label = "no_time_decay"
-        else:
-            label = f"time_decay_hl_{half_life}"
-
-        recovery_file = os.path.join(recovery_dir, f"{label}.xlsx")
-
-        print("\n" + "#" * 100)
-        print(f"STARTING RF HALF-LIFE CASE: {label}")
-        print("#" * 100)
-
-        case_start = time.perf_counter()
-
-        target_df = _month_end_index(ff6_df_rel)
-
-        print(f"Created target dataframe: ff6_df_rel_{label}")
-
-        (
-            predictions_df,
-            results_df,
-            diag_df,
-            grid_results_df,
-            param_summary_df,
-            best_params_df,
-            timing_df,
-        ) = yearly_walk_forward_random_forest_grid_search_timed_recoverable(
-            ff6_target_df=target_df,
-            economic_variables_final=economic_variables_final,
-            first_validation_year=first_validation_year,
-            last_validation_year=last_validation_year,
-            validation_window_years=validation_window_years,
-            train_start=train_start,
-            factor_cols=factor_cols,
-            grid_kwargs=grid_kwargs,
-            half_life=half_life,
-            recovery=recovery,
-            recovery_file=recovery_file,
-            recovery_metadata={
-                "half_life": half_life,
-                "half_life_label": label,
-                "min_periods": min_periods,
-            },
-        )
-
-        case_elapsed = time.perf_counter() - case_start
-
-        results_df_labeled = results_df.copy()
-        results_df_labeled["train_start"] = train_start
-        results_df_labeled["first_validation_year"] = first_validation_year
-        results_df_labeled["half_life"] = half_life
-        results_df_labeled["half_life_label"] = label
-
-        predictions_labeled = predictions_df.copy()
-        predictions_labeled.columns = pd.MultiIndex.from_product(
-            [[label], predictions_labeled.columns],
-            names=["half_life_label", "factor"],
-        )
-
-        combined_results.append(results_df_labeled)
-        combined_predictions.append(predictions_labeled)
-
-        results_by_half_life[label] = {
-            "half_life": half_life,
-            "half_life_label": label,
-            "target_df": target_df,
-            "predictions": predictions_df,
-            "results": results_df_labeled,
-            "diagnostics": diag_df,
-            "grid_results": grid_results_df,
-            "param_summary": param_summary_df,
-            "best_params": best_params_df,
-            "timing": timing_df,
-        }
-
-        print(f"Completed RF half-life case {label} in {case_elapsed:.1f}s")
-
-    combined_results_df = pd.concat(combined_results).sort_index()
-    combined_predictions_df = pd.concat(combined_predictions, axis=1).sort_index()
-
-    grand_elapsed = time.perf_counter() - grand_start
-
-    print("\n" + "#" * 100)
-    print(f"ALL RF HALF-LIFE CASES COMPLETE. TOTAL ELAPSED: {grand_elapsed:.1f}s")
-    print("#" * 100)
-
-    return results_by_half_life, combined_results_df, combined_predictions_df
-
-# ============================================================
-# 6. Parallel half-lives version
-# ============================================================
-
-from joblib import Parallel, delayed
-import copy
-import os
-import time
-import pandas as pd
-
-
-def _run_one_half_life_case(
-    half_life,
-    ff6_df_rel,
-    economic_variables_final,
-    first_validation_year,
-    last_validation_year,
-    validation_window_years,
-    train_start,
-    factor_cols,
-    grid_kwargs,
-    recovery,
-    recovery_dir,
-):
-    if half_life is None:
-        label = "no_time_decay"
-    else:
-        label = f"time_decay_hl_{half_life}"
-
-    recovery_file = os.path.join(recovery_dir, f"{label}.xlsx")
-
-    target_df = _month_end_index(ff6_df_rel)
-
-    (
-        predictions_df,
-        results_df,
-        diag_df,
-        grid_results_df,
-        param_summary_df,
-        best_params_df,
-        timing_df,
-    ) = yearly_walk_forward_random_forest_grid_search_timed_recoverable(
-        ff6_target_df=target_df,
-        economic_variables_final=economic_variables_final,
-        first_validation_year=first_validation_year,
-        last_validation_year=last_validation_year,
-        validation_window_years=validation_window_years,
-        train_start=train_start,
-        factor_cols=factor_cols,
-        grid_kwargs=grid_kwargs,
-        half_life=half_life,
-        recovery=recovery,
-        recovery_file=recovery_file,
-        recovery_metadata={
-            "half_life": half_life,
-            "half_life_label": label,
-        },
-    )
-
-    results_df_labeled = results_df.copy()
-    results_df_labeled["train_start"] = train_start
-    results_df_labeled["first_validation_year"] = first_validation_year
-    results_df_labeled["half_life"] = half_life
-    results_df_labeled["half_life_label"] = label
-
-    predictions_labeled = predictions_df.copy()
-    predictions_labeled.columns = pd.MultiIndex.from_product(
-        [[label], predictions_labeled.columns],
-        names=["half_life_label", "factor"],
-    )
-
-    return label, {
-        "half_life": half_life,
-        "half_life_label": label,
-        "target_df": target_df,
-        "predictions": predictions_df,
-        "results": results_df_labeled,
-        "diagnostics": diag_df,
-        "grid_results": grid_results_df,
-        "param_summary": param_summary_df,
-        "best_params": best_params_df,
-        "timing": timing_df,
-        "predictions_labeled": predictions_labeled,
-    }
-
-
-def run_random_forest_walkforward_for_half_lives_parallel(
-    ff6_df_rel,
-    economic_variables_final,
-    half_lives,
-    first_validation_year=1997,
-    last_validation_year=None,
-    validation_window_years=1,
-    train_start="1978-01-01",
-    factor_cols=None,
-    grid_kwargs=None,
-    recovery=False,
-    recovery_dir="rf_recovery",
-    n_half_life_jobs=2,
-):
-    grid_kwargs_local = copy.deepcopy(grid_kwargs or {})
-
-    # Avoid nested parallelism only when we actually parallelize across
-    # multiple half-life cases. If n_half_life_jobs == 1, preserve the
-    # user's grid-search n_jobs setting so the hyperparameter lattice can
-    # run in parallel.
-    if n_half_life_jobs != 1 and len(half_lives) > 1:
-        grid_kwargs_local["n_jobs"] = 1
-
-    out = Parallel(n_jobs=n_half_life_jobs, backend="loky")(
-        delayed(_run_one_half_life_case)(
-            half_life,
-            ff6_df_rel,
-            economic_variables_final,
-            first_validation_year,
-            last_validation_year,
-            validation_window_years,
-            train_start,
-            factor_cols,
-            grid_kwargs_local,
-            recovery,
-            recovery_dir,
-        )
-        for half_life in half_lives
-    )
-
-    results_by_half_life = {label: obj for label, obj in out}
-
-    combined_results_df = pd.concat(
-        [obj["results"] for _, obj in out]
-    ).sort_index()
-
-    combined_predictions_df = pd.concat(
-        [obj["predictions_labeled"] for _, obj in out],
-        axis=1,
-    ).sort_index()
-
-    return results_by_half_life, combined_results_df, combined_predictions_df
-
-
-# ============================================================
-# 6.Monthly refit of trained models
-# ============================================================
-
+from __future__ import annotations
+
+from dataclasses import dataclass
+import importlib
+import warnings
+from typing import Any, Callable, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import pandas as pd
-from sklearn.metrics import mean_squared_error, r2_score
+import matplotlib.pyplot as plt
 
 
-# Serial version
+# -----------------------------------------------------------------------------
+# 1. Existing RF-module API
+# -----------------------------------------------------------------------------
 
-def refit_monthly_from_best_params(
-    best_model_params_df,
-    ff6_df_rel,
-    economic_variables_final,
-    train_start="1978-01-01",
-    factor_cols=None,
-    year_col="final_test_year",
-    half_life_label_col="half_life_label",
-    half_life_col="half_life",
-    random_state=42,
-    n_jobs=-1,
-):
-    """
-    Refit the selected Random Forest model month-by-month using fixed
-    hyperparameters selected by the yearly walk-forward grid search.
+@dataclass(frozen=True)
+class RegimesRFApi:
+    """Container for functions imported from the existing RF module.
 
-    This function is backward-compatible with older result DataFrames but now
-    also carries through the Methodology v1.0 parameters:
+    The object makes the dependency explicit and avoids duplicating the
+    equilibrium and empirical-calibration implementation.
 
-        return_weight_power
-        return_weight_epsilon
-        equilibrium_method
-        equilibrium_min_periods
-        objective_weight_*
-        objective_label / objective_combo_id
-
-    For each final test year Y, half-life label, and factor:
-
-        1. Use the best hyperparameters already selected for that
-           factor / year / half-life case.
-        2. Predict January of year Y using information available up to
-           December of Y-1.
-        3. Then include January once it has passed.
-        4. Continue month by month through December.
-
-    Timing convention
-    -----------------
-    The model uses X_t -> r_{t+1}. Therefore, to predict return month M,
-    the predictor month is M-1 and the training sample only includes return
-    observations known through month M-1.
-
-    Returns
-    -------
-    combined_predictions_df : DataFrame
-        Monthly predictions with index = predicted return month and columns
-        = MultiIndex(half_life_label, factor).
-
-    combined_results_df : DataFrame
-        One row per factor / final_test_year / half_life_label. Includes all
-        raw and BL/equilibrium-relative test metrics, selected objective
-        weights, and test_objective when applicable.
+    Attributes
+    ----------
+    compute_equilibrium_stats : callable
+        Progressive equilibrium mean and volatility function.
+    fit_empirical_calibration_functions_by_factor : callable
+        Fits the empirical calibration function C_f(z) by view.
+    compute_confidence_calibrated_views : callable
+        Produces calibrated views, gamma, and detailed diagnostics.
+    pooled_bl_forecast_evaluation : callable or None
+        Optional pooled evaluation helper from the RF module.
     """
 
-    params = best_model_params_df.copy()
+    compute_equilibrium_stats: Callable
+    fit_empirical_calibration_functions_by_factor: Callable
+    compute_confidence_calibrated_views: Callable
+    pooled_bl_forecast_evaluation: Optional[Callable] = None
 
-    if isinstance(params.index, pd.MultiIndex):
-        params = params.reset_index()
-    else:
-        params = params.reset_index().rename(columns={"index": "factor"})
 
-    if half_life_label_col != "half_life_label":
-        params = params.rename(columns={half_life_label_col: "half_life_label"})
-        half_life_label_col = "half_life_label"
-
-    if factor_cols is not None:
-        params = params[params["factor"].isin(factor_cols)].copy()
-
-    ff6 = _month_end_index(ff6_df_rel)
-    econ = _month_end_index(economic_variables_final)
-
-    all_predictions = []
-    result_rows = []
-
-    labels = sorted(params[half_life_label_col].dropna().unique())
-
-    for label in labels:
-        params_label = params[params[half_life_label_col] == label].copy()
-        label_predictions = []
-
-        for _, row in params_label.iterrows():
-            factor = row["factor"]
-            final_test_year = int(row[year_col])
-            half_life = row[half_life_col]
-
-            if pd.isna(half_life):
-                half_life = None
-
-            return_weight_power = float(row.get("return_weight_power", 0.0))
-            return_weight_epsilon = float(row.get("return_weight_epsilon", 1e-8))
-            equilibrium_method = row.get("equilibrium_method", "auto")
-            equilibrium_min_periods = int(row.get("equilibrium_min_periods", 12))
-
-            monthly_preds = []
-
-            for month in range(1, 13):
-                target_month = (
-                    pd.Timestamp(final_test_year, month, 1)
-                    .to_period("M")
-                    .to_timestamp("M")
-                )
-
-                predictor_month = target_month - pd.offsets.MonthEnd(1)
-                train_end = predictor_month - pd.offsets.MonthEnd(1)
-
-                preds, _, _ = fit_random_forest_factor_models(
-                    ff6_df=ff6,
-                    economic_variables_final=econ,
-                    factor_cols=[factor],
-                    train_start=train_start,
-                    train_end=train_end,
-                    test_start=predictor_month,
-                    test_end=predictor_month,
-                    n_estimators=int(row["n_estimators"]),
-                    max_depth=None if pd.isna(row["max_depth"]) else int(row["max_depth"]),
-                    min_samples_leaf=int(row["min_samples_leaf"]),
-                    min_samples_split=int(row["min_samples_split"]),
-                    max_features=row["max_features"],
-                    bootstrap=bool(row["bootstrap"]),
-                    max_samples=None if pd.isna(row["max_samples"]) else row["max_samples"],
-                    oob_score=bool(row.get("oob_score_enabled", False)),
-                    use_distance_weights=bool(row["use_distance_weights"]),
-                    bandwidth_percentile=float(row["bandwidth_percentile"]),
-                    distance_power=float(row["distance_power"]),
-                    half_life=half_life,
-                    return_weight_power=return_weight_power,
-                    return_weight_epsilon=return_weight_epsilon,
-                    equilibrium_method=equilibrium_method,
-                    equilibrium_min_periods=equilibrium_min_periods,
-                    random_state=random_state,
-                    n_jobs=n_jobs,
-                )
-
-                monthly_preds.append(preds)
-
-            factor_pred = pd.concat(monthly_preds).sort_index()
-            label_predictions.append(factor_pred)
-
-            y_pred = factor_pred[factor].dropna()
-            y_real = ff6[factor].copy()
-
-            pi_df, sigma_df = compute_equilibrium_stats(
-                ff6[[factor]],
-                half_life=half_life,
-                method=equilibrium_method,
-                min_periods=equilibrium_min_periods,
-            )
-            metrics = compute_rf_forecast_metrics(
-                y_pred,
-                y_real,
-                pi=pi_df[factor],
-                sigma=sigma_df[factor],
-                prefix="test_",
-            )
-
-            result = {
-                "factor": factor,
-                "final_test_year": final_test_year,
-                "model_type": row.get("model_type", "RandomForestRegressor"),
-                "n_estimators": int(row["n_estimators"]),
-                "max_depth": None if pd.isna(row["max_depth"]) else int(row["max_depth"]),
-                "min_samples_leaf": int(row["min_samples_leaf"]),
-                "min_samples_split": int(row["min_samples_split"]),
-                "max_features": row["max_features"],
-                "bootstrap": bool(row["bootstrap"]),
-                "max_samples": None if pd.isna(row["max_samples"]) else row["max_samples"],
-                "oob_score_enabled": bool(row.get("oob_score_enabled", False)),
-                "use_distance_weights": bool(row["use_distance_weights"]),
-                "bandwidth_percentile": float(row["bandwidth_percentile"]),
-                "distance_power": float(row["distance_power"]),
-                "return_weight_power": return_weight_power,
-                "return_weight_epsilon": return_weight_epsilon,
-                "equilibrium_method": equilibrium_method,
-                "equilibrium_min_periods": equilibrium_min_periods,
-                "half_life": half_life,
-                "half_life_label": label,
-            }
-            result.update(metrics)
-
-            obj_weight_cols = [c for c in row.index if str(c).startswith("objective_weight_")]
-            metric_names = [c.replace("objective_weight_", "") for c in obj_weight_cols]
-            if obj_weight_cols:
-                objective_weights = {m: row[f"objective_weight_{m}"] for m in metric_names}
-                for m in metric_names:
-                    result[f"objective_weight_{m}"] = objective_weights[m]
-                result["objective_combo_id"] = row.get("objective_combo_id", np.nan)
-                result["objective_label"] = row.get("objective_label", "")
-                result["test_objective"] = compute_objective_score(
-                    result,
-                    objective_weights,
-                    metric_names,
-                    prefix="test_",
-                )
-            else:
-                result["test_objective"] = np.nan
-
-            result_rows.append(result)
-
-        label_pred_df = (
-            pd.concat(label_predictions, axis=0)
-            .sort_index()
-            .groupby(level=0)
-            .first()
-        )
-        label_pred_df.columns = pd.MultiIndex.from_product(
-            [[label], label_pred_df.columns],
-            names=["half_life_label", "factor"],
-        )
-
-        all_predictions.append(label_pred_df)
-
-    combined_predictions_df = pd.concat(all_predictions, axis=1).sort_index()
-
-    combined_results_df = (
-        pd.DataFrame(result_rows)
-        .sort_values(["factor", "final_test_year", "half_life_label"])
-        .set_index(["factor", "final_test_year"])
-    )
-
-    return combined_predictions_df, combined_results_df
-
-
-# Parallel version
-
-from joblib import Parallel, delayed
-import copy
-
-
-def _refit_one_half_life_label_monthly(
-    label,
-    params,
-    ff6,
-    econ,
-    train_start,
-    factor_cols,
-    year_col,
-    half_life_col,
-    random_state,
-    n_jobs,
-    verbose=True,
-):
-    """
-    Worker for refit_monthly_from_best_params_parallel.
-
-    Uses the selected yearly best parameters exactly as supplied, including
-    return-magnitude weighting and equilibrium-statistic choices, and reports
-    the same raw and BL/equilibrium-relative metrics as the yearly pipeline.
-    """
-    params_label = params[params["half_life_label"] == label].copy()
-
-    if factor_cols is not None:
-        params_label = params_label[params_label["factor"].isin(factor_cols)].copy()
-
-    label_predictions = []
-    result_rows = []
-
-    years = sorted(params_label[year_col].dropna().astype(int).unique())
-
-    for final_test_year in years:
-        params_year = params_label[params_label[year_col].astype(int) == final_test_year]
-
-        for _, row in params_year.iterrows():
-            factor = row["factor"]
-            half_life = row[half_life_col]
-
-            if pd.isna(half_life):
-                half_life = None
-
-            return_weight_power = float(row.get("return_weight_power", 0.0))
-            return_weight_epsilon = float(row.get("return_weight_epsilon", 1e-8))
-            equilibrium_method = row.get("equilibrium_method", "auto")
-            equilibrium_min_periods = int(row.get("equilibrium_min_periods", 12))
-
-            monthly_preds = []
-
-            for month in range(1, 13):
-                target_month = (
-                    pd.Timestamp(final_test_year, month, 1)
-                    .to_period("M")
-                    .to_timestamp("M")
-                )
-
-                predictor_month = target_month - pd.offsets.MonthEnd(1)
-                train_end = predictor_month - pd.offsets.MonthEnd(1)
-
-                preds, _, _ = fit_random_forest_factor_models(
-                    ff6_df=ff6,
-                    economic_variables_final=econ,
-                    factor_cols=[factor],
-                    train_start=train_start,
-                    train_end=train_end,
-                    test_start=predictor_month,
-                    test_end=predictor_month,
-                    n_estimators=int(row["n_estimators"]),
-                    max_depth=None if pd.isna(row["max_depth"]) else int(row["max_depth"]),
-                    min_samples_leaf=int(row["min_samples_leaf"]),
-                    min_samples_split=int(row["min_samples_split"]),
-                    max_features=row["max_features"],
-                    bootstrap=bool(row["bootstrap"]),
-                    max_samples=None if pd.isna(row["max_samples"]) else row["max_samples"],
-                    oob_score=bool(row.get("oob_score_enabled", False)),
-                    use_distance_weights=bool(row["use_distance_weights"]),
-                    bandwidth_percentile=float(row["bandwidth_percentile"]),
-                    distance_power=float(row["distance_power"]),
-                    half_life=half_life,
-                    return_weight_power=return_weight_power,
-                    return_weight_epsilon=return_weight_epsilon,
-                    equilibrium_method=equilibrium_method,
-                    equilibrium_min_periods=equilibrium_min_periods,
-                    random_state=random_state,
-                    n_jobs=n_jobs,
-                )
-
-                monthly_preds.append(preds)
-
-            factor_pred = pd.concat(monthly_preds).sort_index()
-            label_predictions.append(factor_pred)
-
-            y_pred = factor_pred[factor].dropna()
-            y_real = ff6[factor].copy()
-
-            pi_df, sigma_df = compute_equilibrium_stats(
-                ff6[[factor]],
-                half_life=half_life,
-                method=equilibrium_method,
-                min_periods=equilibrium_min_periods,
-            )
-            metrics = compute_rf_forecast_metrics(
-                y_pred,
-                y_real,
-                pi=pi_df[factor],
-                sigma=sigma_df[factor],
-                prefix="test_",
-            )
-
-            result = {
-                "factor": factor,
-                "final_test_year": final_test_year,
-                "model_type": row.get("model_type", "RandomForestRegressor"),
-                "n_estimators": int(row["n_estimators"]),
-                "max_depth": None if pd.isna(row["max_depth"]) else int(row["max_depth"]),
-                "min_samples_leaf": int(row["min_samples_leaf"]),
-                "min_samples_split": int(row["min_samples_split"]),
-                "max_features": row["max_features"],
-                "bootstrap": bool(row["bootstrap"]),
-                "max_samples": None if pd.isna(row["max_samples"]) else row["max_samples"],
-                "oob_score_enabled": bool(row.get("oob_score_enabled", False)),
-                "use_distance_weights": bool(row["use_distance_weights"]),
-                "bandwidth_percentile": float(row["bandwidth_percentile"]),
-                "distance_power": float(row["distance_power"]),
-                "return_weight_power": return_weight_power,
-                "return_weight_epsilon": return_weight_epsilon,
-                "equilibrium_method": equilibrium_method,
-                "equilibrium_min_periods": equilibrium_min_periods,
-                "half_life": half_life,
-                "half_life_label": label,
-            }
-            result.update(metrics)
-
-            obj_weight_cols = [c for c in row.index if str(c).startswith("objective_weight_")]
-            metric_names = [c.replace("objective_weight_", "") for c in obj_weight_cols]
-            if obj_weight_cols:
-                objective_weights = {m: row[f"objective_weight_{m}"] for m in metric_names}
-                for m in metric_names:
-                    result[f"objective_weight_{m}"] = objective_weights[m]
-                result["objective_combo_id"] = row.get("objective_combo_id", np.nan)
-                result["objective_label"] = row.get("objective_label", "")
-                result["test_objective"] = compute_objective_score(
-                    result,
-                    objective_weights,
-                    metric_names,
-                    prefix="test_",
-                )
-            else:
-                result["test_objective"] = np.nan
-
-            result_rows.append(result)
-
-        if verbose:
-            print(f"[{label}] completed year {final_test_year}")
-
-    label_pred_df = (
-        pd.concat(label_predictions, axis=0)
-        .sort_index()
-        .groupby(level=0)
-        .first()
-    )
-
-    label_pred_df.columns = pd.MultiIndex.from_product(
-        [[label], label_pred_df.columns],
-        names=["half_life_label", "factor"],
-    )
-
-    return label_pred_df, result_rows
-
-
-def refit_monthly_from_best_params_parallel(
-    best_model_params_df,
-    ff6_df_rel,
-    economic_variables_final,
-    train_start="1978-01-01",
-    factor_cols=None,
-    year_col="final_test_year",
-    half_life_label_col="half_life_label",
-    half_life_col="half_life",
-    random_state=42,
-    n_jobs=1,
-    n_half_life_jobs=4,
-    verbose=True,
-):
-    """
-    Refit selected RF/tree models month-by-month, parallelized by half-life label.
-
-    Purpose
-    -------
-    The original walk-forward procedure chooses best hyperparameters for each:
-
-        factor × final_test_year × half_life_label
-
-    and then predicts the whole test year using one model fitted up to the
-    end of the validation window.
-
-    This function performs a stricter monthly updating experiment:
-
-        For each final test year Y:
-            - Predict January using data available up to December of Y-1.
-            - Then include January once it has passed.
-            - Predict February.
-            - Continue month by month through December.
-
-    The hyperparameters are not re-selected monthly. They are taken as fixed
-    from best_model_params_df.
-
-    Timing convention
-    -----------------
-    The model uses:
-
-        X_t -> r_{t+1}
-
-    Therefore, to predict return month M, the predictor month is M-1.
-
-    Parallelization
-    ---------------
-    Parallelization is across half_life_label values.
-
-    Example:
-        no_time_decay, time_decay_hl_120, time_decay_hl_180, time_decay_hl_240
-
-    Each half-life is independent, so this is a safe outer parallelization unit.
-
-    Important:
-        If n_half_life_jobs > 1, keep n_jobs small, usually n_jobs=1,
-        to avoid nested CPU oversubscription.
+def load_regimes_rf_functions(module_name: Optional[str] = None) -> RegimesRFApi:
+    """Load the existing REGIMES equilibrium and calibration functions.
 
     Parameters
     ----------
-    best_model_params_df : DataFrame
-        DataFrame containing best parameters per factor, final_test_year,
-        and half_life_label. Usually combined_results_df from the original
-        walk-forward run.
-
-    ff6_df_rel : DataFrame
-        Raw realized factor and spread returns.
-
-    economic_variables_final : DataFrame
-        Economic variables used as model inputs and distance variables.
-
-    train_start : str
-        Initial start date of the expanding training sample.
-
-    factor_cols : list or None
-        Factors/spreads to process. If None, all factors in best_model_params_df
-        are processed.
-
-    year_col : str
-        Column containing the final test year.
-
-    half_life_label_col : str
-        Column containing the half-life label.
-
-    half_life_col : str
-        Column containing the numerical half-life.
-
-    random_state : int
-        Random seed passed to RandomForestRegressor.
-
-    n_jobs : int
-        Inner RF parallelism. Recommended: 1 when n_half_life_jobs > 1.
-
-    n_half_life_jobs : int
-        Number of half-life labels to run in parallel.
-
-    verbose : bool
-        If True, each worker prints a message after completing each test year.
-        With joblib/loky, messages may appear delayed or batched.
+    module_name : str or None
+        Explicit importable module name. If omitted, canonical REGIMES names
+        are tried in sequence.
 
     Returns
     -------
-    combined_predictions_df : DataFrame
-        Monthly predictions with:
+    RegimesRFApi
+        References to the imported functions.
 
-            index   = predicted return month
-            columns = MultiIndex(half_life_label, factor)
+    Raises
+    ------
+    ImportError
+        If no candidate module can be imported.
+    AttributeError
+        If an imported module lacks a required function.
 
-        This has the same structure as combined_predictions_df_rf.
-
-    combined_results_df : DataFrame
-        One row per factor / final_test_year / half_life_label with:
-
-            model_type
-            test_mse
-            test_rmse
-            test_r2
-            test_ic
-            half_life
-            half_life_label
+    Examples
+    --------
+    >>> rf_api = load_regimes_rf_functions(
+    ...     "REGIMES_random_forest_walkforward_core_v1_0_1_POOLED_EVAL"
+    ... )
     """
+    candidates = [module_name] if module_name else [
+        "REGIMES_random_forest_walkforward_core_v1_0_2_WALKFORWARD_CALIBRATION",
+        "REGIMES_random_forest_walkforward_core_v1_0_1_POOLED_EVAL",
+        "random_forest_walkforward_core_v1_0",
+    ]
+    errors = []
+    for name in candidates:
+        try:
+            mod = importlib.import_module(name)
+            required = [
+                "compute_equilibrium_stats",
+                "fit_empirical_calibration_functions_by_factor",
+                "compute_confidence_calibrated_views",
+            ]
+            missing = [x for x in required if not hasattr(mod, x)]
+            if missing:
+                raise AttributeError(f"missing {missing}")
+            return RegimesRFApi(
+                mod.compute_equilibrium_stats,
+                mod.fit_empirical_calibration_functions_by_factor,
+                mod.compute_confidence_calibrated_views,
+                getattr(mod, "pooled_bl_forecast_evaluation", None),
+            )
+        except Exception as exc:
+            errors.append(f"{name}: {exc}")
+    raise ImportError("Could not import REGIMES RF module:\n" + "\n".join(errors))
 
-    params = best_model_params_df.copy()
 
-    if isinstance(params.index, pd.MultiIndex):
-        params = params.reset_index()
+# -----------------------------------------------------------------------------
+# 2. General helpers
+# -----------------------------------------------------------------------------
+
+def _month_end(df):
+    out = df.copy()
+    out.index = pd.to_datetime(out.index).to_period("M").to_timestamp("M")
+    return out.sort_index()
+
+
+def _extract_label(df: pd.DataFrame, half_life_label: Optional[str]) -> pd.DataFrame:
+    out = df.copy()
+    if isinstance(out.columns, pd.MultiIndex):
+        labels = list(out.columns.get_level_values(0).unique())
+        if half_life_label is None:
+            if len(labels) != 1:
+                raise ValueError("Provide half_life_label for MultiIndex columns.")
+            half_life_label = labels[0]
+        out = out.xs(half_life_label, axis=1, level=0)
+    return _month_end(out).astype(float)
+
+
+def _series(values, index, name):
+    if isinstance(values, pd.Series):
+        out = values.reindex(index).astype(float)
+    elif isinstance(values, Mapping):
+        out = pd.Series(values, dtype=float).reindex(index)
     else:
-        params = params.reset_index().rename(columns={"index": "factor"})
+        arr = np.asarray(values, dtype=float).reshape(-1)
+        if len(arr) != len(index):
+            raise ValueError(f"{name} length mismatch.")
+        out = pd.Series(arr, index=index, dtype=float)
+    if out.isna().any():
+        raise ValueError(f"{name} has missing values for {list(out.index[out.isna()])}")
+    return out
 
-    if half_life_label_col != "half_life_label":
-        params = params.rename(columns={half_life_label_col: "half_life_label"})
-        half_life_label_col = "half_life_label"
 
-    ff6 = _month_end_index(ff6_df_rel)
-    econ = _month_end_index(economic_variables_final)
+# -----------------------------------------------------------------------------
+# 3. View matrix construction
+# -----------------------------------------------------------------------------
 
-    labels = sorted(params[half_life_label_col].dropna().unique())
+def parse_view_name(view_name: str, asset_names: Sequence[str], separator="_minus_"):
+    """Parse an absolute or simple relative view name into coefficients.
 
-    out = Parallel(n_jobs=n_half_life_jobs, backend="loky", verbose=10)(
-        delayed(_refit_one_half_life_label_monthly)(
-            label,
-            params,
-            ff6,
-            econ,
-            train_start,
-            factor_cols,
-            year_col,
-            half_life_col,
-            random_state,
-            n_jobs,
-            verbose,
-        )
-        for label in labels
-    )
+    Parameters
+    ----------
+    view_name : str
+        Absolute view such as ``CMA`` or relative view such as
+        ``HML_minus_CMA``.
+    asset_names : sequence of str
+        Optimization asset basis.
+    separator : str
+        Token separating the long and short legs of a relative view.
 
-    combined_predictions_df = pd.concat(
-        [x[0] for x in out],
-        axis=1,
-    ).sort_index()
+    Returns
+    -------
+    dict[str, float]
+        Asset coefficients used to create one row of P.
 
-    combined_results_df = (
-        pd.DataFrame([row for _, rows in out for row in rows])
-        .sort_values(["factor", "final_test_year", "half_life_label"])
-        .set_index(["factor", "final_test_year"])
-    )
-
-    return combined_predictions_df, combined_results_df
-
-# ============================================================
-# 8. Empirical confidence calibration and BL view construction
-# ============================================================
-
-class EmpiricalCalibrationFunction:
+    Examples
+    --------
+    >>> parse_view_name("CMA", ["CMA", "HML"])
+    {'CMA': 1.0}
+    >>> parse_view_name("HML_minus_CMA", ["CMA", "HML"])
+    {'HML': 1.0, 'CMA': -1.0}
     """
-    Callable empirical calibration function ``C_f(x)``.
+    assets = set(asset_names)
+    if view_name in assets:
+        return {view_name: 1.0}
+    if separator in view_name:
+        left, right = view_name.split(separator, 1)
+        if left in assets and right in assets:
+            return {left: 1.0, right: -1.0}
+    raise KeyError(f"Cannot parse view '{view_name}'.")
 
-    The object is returned by :func:`fit_empirical_calibration_function` and
-    can be called directly on scalars, NumPy arrays, or pandas Series.
 
-    Conceptual role
-    ---------------
-    The Random Forest produces a raw return forecast for month ``t+1``. The
-    forecast is standardized relative to the equilibrium estimate available at
-    month ``t``:
+def build_view_matrix(
+    asset_names: Sequence[str],
+    view_names: Sequence[str],
+    view_definitions: Optional[Mapping[str, Mapping[str, float]]] = None,
+    separator: str = "_minus_",
+) -> pd.DataFrame:
+    """Build the Black-Litterman view matrix P.
 
-        z_pred,t+1 = (r_hat_t+1 - Pi_t) / sigma_t
+    Parameters
+    ----------
+    asset_names : sequence of str
+        Optimization assets and column order of P.
+    view_names : sequence of str
+        Absolute and relative view names.
+    view_definitions : mapping or None
+        Optional explicit coefficients for complex views. Explicit entries
+        override automatic name parsing.
+    separator : str
+        Relative-view separator used by :func:`parse_view_name`.
 
-    The calibration input ``x`` is selected by ``calibration_x``:
-
-        calibration_x='signed'   -> x = z_pred
-        calibration_x='absolute' -> x = |z_pred|
-
-    The fitted function maps ``x`` into an empirical performance score:
-
-        x -> C_f,t(x)
-
-    In walk-forward use, a different object is fitted for each factor and
-    prediction date. The object associated with prediction date ``t+1`` uses
-    only completed prediction/realization pairs dated strictly before ``t+1``.
-
-    The score is intentionally distinct from Black-Litterman confidence.
-    :meth:`to_confidence` converts the fitted score into ``gamma`` in [0, 1].
-    The calibrated view is then:
-
-        Q_t = Pi_t + gamma_t * (r_hat_t+1 - Pi_t)
-
-    Supported fitted methods
-    ------------------------
-    equal_width_bins
-        Divide the calibration-input range into equal-width bins and estimate
-        the mean target inside each retained bin.
-
-    equal_frequency_bins / quantile_bins
-        Divide the observations into approximately equal-sized groups and
-        estimate the mean target inside each retained bin.
-
-    kernel
-        Nadaraya-Watson Gaussian-kernel smoother.
-
-    spline
-        Univariate spline/interpolation smoother. Uses SciPy when available;
-        otherwise falls back to linear interpolation.
-
-    isotonic
-        Monotone calibration curve using ``sklearn.isotonic.IsotonicRegression``.
+    Returns
+    -------
+    pandas.DataFrame
+        Rows are views and columns are optimization assets.
 
     Notes
     -----
-    ``calibration_x='signed'`` permits confidence to differ between positive
-    and negative forecast deviations. ``calibration_x='absolute'`` treats
-    signal magnitude as the calibration variable and assumes that positive and
-    negative forecasts of the same strength share a common reliability curve.
+    Relative views are not optimization assets. For asset order
+    ``[CMA, HML, SMB, MOM, MKT_RF, RMW]``, the view
+    ``HML_minus_CMA`` is represented as ``[-1, 1, 0, 0, 0, 0]``.
+
+    Examples
+    --------
+    >>> P = build_view_matrix(asset_names, view_names)
     """
-
-    def __init__(
-        self,
-        method,
-        calibration_target,
-        x_train,
-        y_train,
-        fitted_data,
-        confidence_transform="auto",
-        metadata=None,
-    ):
-        self.method = method
-        self.calibration_target = calibration_target
-        self.x_train = np.asarray(x_train, dtype=float)
-        self.y_train = np.asarray(y_train, dtype=float)
-        self.fitted_data = fitted_data or {}
-        self.confidence_transform = confidence_transform
-        self.metadata = metadata or {}
-
-    def __call__(self, x_value):
-        """Evaluate ``C_f(x)`` on a scalar, array, or pandas Series."""
-        is_series = isinstance(x_value, pd.Series)
-        index = x_value.index if is_series else None
-        x = np.asarray(pd.Series(x_value, dtype=float), dtype=float)
-
-        if self.method in ("equal_width_bins", "equal_frequency_bins", "quantile_bins"):
-            centers = np.asarray(self.fitted_data["centers"], dtype=float)
-            scores = np.asarray(self.fitted_data["scores"], dtype=float)
-            if len(centers) == 0:
-                out = np.full_like(x, np.nan, dtype=float)
-            elif len(centers) == 1:
-                out = np.full_like(x, scores[0], dtype=float)
-            else:
-                out = np.interp(x, centers, scores, left=scores[0], right=scores[-1])
-
-        elif self.method == "kernel":
-            bw = float(self.fitted_data["bandwidth"])
-            xt = self.x_train
-            yt = self.y_train
-            out = []
-            for xi in x:
-                if pd.isna(xi) or len(xt) == 0 or bw <= 0:
-                    out.append(np.nan)
-                    continue
-                u = (xi - xt) / bw
-                w = np.exp(-0.5 * u * u)
-                denom = np.sum(w)
-                out.append(np.nan if denom <= 0 else float(np.sum(w * yt) / denom))
-            out = np.asarray(out, dtype=float)
-
-        elif self.method == "spline":
-            spline_obj = self.fitted_data.get("spline_obj", None)
-            centers = np.asarray(self.fitted_data.get("centers", []), dtype=float)
-            scores = np.asarray(self.fitted_data.get("scores", []), dtype=float)
-            if spline_obj is not None:
-                out = np.asarray(spline_obj(x), dtype=float)
-            elif len(centers) == 0:
-                out = np.full_like(x, np.nan, dtype=float)
-            elif len(centers) == 1:
-                out = np.full_like(x, scores[0], dtype=float)
-            else:
-                out = np.interp(x, centers, scores, left=scores[0], right=scores[-1])
-
-        elif self.method == "isotonic":
-            iso = self.fitted_data["isotonic_obj"]
-            out = np.asarray(iso.predict(x), dtype=float)
-
-        else:
-            raise ValueError(f"Unknown fitted calibration method: {self.method}")
-
-        if is_series:
-            return pd.Series(out, index=index, name="calibration_score")
-        return out[0] if np.ndim(x_value) == 0 else out
-
-    def to_confidence(self, score):
-        """
-        Transform a calibration score into Black-Litterman confidence gamma.
-
-        The empirical calibration score and confidence are deliberately kept
-        separate. ``C_f,t(x)`` estimates the selected historical performance
-        target, while this method maps that target to a bounded confidence
-        value used for view shrinkage and/or the Idzorek Omega calculation.
-
-        confidence_transform options
-        ----------------------------
-        auto
-            Select a target-appropriate mapping:
-
-            ``sign_success`` / probability / hit_rate
-                ``gamma = clip(score, 0, 1)``. The score is already an
-                estimated success probability.
-
-            ``da_centered`` / centered_da
-                ``gamma = clip(score + 0.5, 0, 1)`` because the target is
-                directional accuracy minus 0.5.
-
-            ``dp_bl`` / bl_directional_payoff
-                ``gamma = logistic(score)``. A zero expected directional
-                payoff maps to 0.5; positive payoff maps above 0.5 and negative
-                payoff below 0.5.
-
-            ``negative_abs_error`` and ``negative_squared_error`` aliases
-                ``gamma = clip(exp(score), 0, 1)``. These targets are zero for
-                a perfect forecast and negative for errors, so confidence is
-                one at zero error and decays smoothly as error increases.
-
-            ``abs_realized_z`` / abs_z_real
-                Min-max scale using the target range in the calibration
-                training sample.
-
-            Unknown/custom targets
-                Min-max scale using the fitted target range.
-
-        identity_clip
-            ``gamma = clip(score, 0, 1)``.
-
-        da_centered_to_confidence
-            ``gamma = clip(score + 0.5, 0, 1)``.
-
-        minmax
-            ``gamma = clip((score - y_min) / (y_max - y_min), 0, 1)`` using
-            the target range of the calibration training sample.
-
-        logistic
-            ``gamma = 1 / (1 + exp(-score))``. This is centered at 0.5 when
-            the score is zero.
-
-        exponential
-            ``gamma = clip(exp(score), 0, 1)``. Intended for targets expressed
-            as a negative loss, such as ``-|error|`` or ``-error^2``.
-
-        Returns
-        -------
-        scalar, numpy.ndarray, or pandas.Series
-            Confidence values in [0, 1], preserving Series indices.
-        """
-        is_series = isinstance(score, pd.Series)
-        index = score.index if is_series else None
-        s = np.asarray(pd.Series(score, dtype=float), dtype=float)
-        transform = str(self.confidence_transform or "auto").lower()
-        target = str(self.calibration_target).lower()
-
-        def _minmax(values):
-            y_min = float(self.metadata.get("target_min", np.nanmin(self.y_train)))
-            y_max = float(self.metadata.get("target_max", np.nanmax(self.y_train)))
-            if not np.isfinite(y_min) or not np.isfinite(y_max) or np.isclose(y_max, y_min):
-                return np.full_like(values, np.nan, dtype=float)
-            return np.clip((values - y_min) / (y_max - y_min), 0.0, 1.0)
-
-        def _logistic(values):
-            # Clipping avoids numerical overflow without changing practical values.
-            v = np.clip(values, -700.0, 700.0)
-            return 1.0 / (1.0 + np.exp(-v))
-
-        def _exponential(values):
-            # Negative-loss targets should be <= 0. Positive spline overshoot is
-            # conservatively capped at confidence one.
-            return np.clip(np.exp(np.clip(values, -700.0, 0.0)), 0.0, 1.0)
-
-        if transform == "auto":
-            if target in ("sign_success", "probability", "hit_rate"):
-                gamma = np.clip(s, 0.0, 1.0)
-            elif target in ("da_centered", "centered_da"):
-                gamma = np.clip(s + 0.5, 0.0, 1.0)
-            elif target in ("dp_bl", "bl_directional_payoff"):
-                gamma = _logistic(s)
-            elif target in (
-                "negative_abs_error", "neg_abs_error", "minus_abs_error",
-                "negative_squared_error", "neg_squared_error", "minus_squared_error",
-            ):
-                gamma = _exponential(s)
-            elif target in ("abs_realized_z", "abs_z_real"):
-                gamma = _minmax(s)
-            else:
-                gamma = _minmax(s)
-        elif transform == "identity_clip":
-            gamma = np.clip(s, 0.0, 1.0)
-        elif transform == "da_centered_to_confidence":
-            gamma = np.clip(s + 0.5, 0.0, 1.0)
-        elif transform == "minmax":
-            gamma = _minmax(s)
-        elif transform == "logistic":
-            gamma = _logistic(s)
-        elif transform in ("exponential", "exp"):
-            gamma = _exponential(s)
-        else:
-            raise ValueError(
-                "confidence_transform must be 'auto', 'identity_clip', "
-                "'da_centered_to_confidence', 'minmax', 'logistic', or "
-                "'exponential'."
-            )
-
-        if is_series:
-            return pd.Series(gamma, index=index, name="gamma")
-        return gamma[0] if np.ndim(score) == 0 else gamma
-
-    def summary(self):
-        """Return a compact summary dictionary for logging and auditing."""
-        out = dict(self.metadata)
-        out.update({
-            "method": self.method,
-            "calibration_target": self.calibration_target,
-            "confidence_transform": self.confidence_transform,
-            "n_obs": len(self.x_train),
-        })
-        return out
+    assets = list(asset_names)
+    definitions = dict(view_definitions or {})
+    rows = []
+    for view in view_names:
+        coeffs = definitions.get(view, parse_view_name(view, assets, separator))
+        row = pd.Series(0.0, index=assets, name=view)
+        for asset, value in coeffs.items():
+            if asset not in assets:
+                raise KeyError(f"View '{view}' references unknown asset '{asset}'.")
+            row.loc[asset] = float(value)
+        rows.append(row)
+    return pd.DataFrame(rows)
 
 
-def _calibration_target_values(z_df, calibration_target="sign_success"):
-    """Create observation-level targets used to fit ``C_f,t(x)``."""
-    target = str(calibration_target).lower()
-    z_pred = z_df["z_pred"].astype(float)
-    z_real = z_df["z_real"].astype(float)
+# -----------------------------------------------------------------------------
+# 4. Existing empirical calibration interface
+# -----------------------------------------------------------------------------
 
-    valid_sign = z_pred.notna() & z_real.notna() & (z_pred != 0) & (z_real != 0)
-
-    if target in ("sign_success", "probability", "hit_rate"):
-        y = pd.Series(np.nan, index=z_df.index, dtype=float)
-        y.loc[valid_sign] = (
-            np.sign(z_pred.loc[valid_sign]) == np.sign(z_real.loc[valid_sign])
-        ).astype(float)
-    elif target in ("da_centered", "centered_da"):
-        y = pd.Series(np.nan, index=z_df.index, dtype=float)
-        y.loc[valid_sign] = (
-            np.sign(z_pred.loc[valid_sign]) == np.sign(z_real.loc[valid_sign])
-        ).astype(float) - 0.5
-    elif target in ("dp_bl", "bl_directional_payoff"):
-        y = np.sign(z_pred) * z_real
-    elif target in ("negative_abs_error", "neg_abs_error", "minus_abs_error"):
-        y = -(z_pred - z_real).abs()
-    elif target in ("negative_squared_error", "neg_squared_error", "minus_squared_error"):
-        y = -((z_pred - z_real) ** 2)
-    elif target in ("abs_realized_z", "abs_z_real"):
-        y = z_real.abs()
-    else:
-        raise ValueError(
-            "calibration_target must be one of: sign_success, da_centered, "
-            "dp_bl, negative_abs_error, negative_squared_error, abs_realized_z."
-        )
-
-    return pd.Series(y, index=z_df.index, dtype=float, name="calibration_target")
-
-
-def _normalize_calibration_x(calibration_x):
-    """Validate and normalize the calibration-input specification."""
-    value = str(calibration_x or "signed").strip().lower()
-    aliases = {
-        "signed": "signed",
-        "z_pred": "signed",
-        "raw": "signed",
-        "absolute": "absolute",
-        "abs": "absolute",
-        "abs_z_pred": "absolute",
-        "magnitude": "absolute",
-    }
-    if value not in aliases:
-        raise ValueError("calibration_x must be 'signed' or 'absolute'.")
-    return aliases[value]
-
-
-def _prepare_calibration_dataframe(
-    predicted_returns,
-    realized_returns,
-    pi,
-    sigma,
-    calibration_target,
-    calibration_x,
+def prepare_bl_calibration(
+    predicted_returns_df: pd.DataFrame,
+    view_returns_df: pd.DataFrame,
+    view_names: Sequence[str],
+    half_life: Optional[float],
+    half_life_label: Optional[str],
+    rf_api: Optional[RegimesRFApi] = None,
+    rf_module_name: Optional[str] = None,
+    equilibrium_method: str = "auto",
+    equilibrium_min_periods: int = 12,
+    method: str = "equal_frequency_bins",
+    calibration_target: str = "sign_success",
+    calibration_x: str = "signed",
+    calibration_min_history: int = 24,
+    calibration_window: Optional[int] = None,
+    n_bins: int = 5,
+    min_bin_obs: int = 5,
+    bandwidth: Optional[float] = None,
+    spline_smoothing: Optional[float] = None,
+    enforce_monotonic: bool = False,
+    confidence_transform: str = "auto",
+    clip_gamma: bool = True,
 ):
-    """Build the aligned observation-level z-score and target table."""
-    z_df = compute_prediction_z_scores(
-        predicted_returns=predicted_returns,
-        realized_returns=realized_returns,
-        pi=pi,
-        sigma=sigma,
-    )
-    if z_df.empty:
-        return z_df
-
-    calibration_x = _normalize_calibration_x(calibration_x)
-    out = z_df.copy()
-    out["z_abs"] = out["z_pred"].abs()
-    out["calibration_x"] = calibration_x
-    out["calibration_x_value"] = (
-        out["z_pred"] if calibration_x == "signed" else out["z_abs"]
-    )
-    out["target"] = _calibration_target_values(
-        out,
-        calibration_target=calibration_target,
-    )
-    out = out.replace([np.inf, -np.inf], np.nan).dropna(
-        subset=["calibration_x_value", "target"]
-    )
-    return out
-
-
-def _fit_empirical_calibration_from_dataframe(
-    calibration_df,
-    method,
-    calibration_target,
-    calibration_x,
-    n_bins,
-    min_bin_obs,
-    bandwidth,
-    spline_smoothing,
-    enforce_monotonic,
-    confidence_transform,
-    factor,
-    metadata_extra=None,
-):
-    """Fit one calibration object from a prepared historical sample."""
-    if calibration_df is None or calibration_df.empty:
-        raise ValueError("No valid calibration target observations after filtering.")
-
-    method = str(method).lower()
-    if method == "quantile_bins":
-        method = "equal_frequency_bins"
-    calibration_x = _normalize_calibration_x(calibration_x)
-
-    x = calibration_df["calibration_x_value"].astype(float).values
-    y = calibration_df["target"].astype(float).values
-    fitted_data = {}
-    fitted_bandwidth = bandwidth
-
-    if method in ("equal_width_bins", "equal_frequency_bins"):
-        tmp = calibration_df[["calibration_x_value", "target"]].copy()
-        if method == "equal_width_bins":
-            tmp["bin"] = pd.cut(tmp["calibration_x_value"], bins=int(n_bins), duplicates="drop")
-        else:
-            tmp["bin"] = pd.qcut(tmp["calibration_x_value"], q=int(n_bins), duplicates="drop")
-
-        grouped = (
-            tmp.groupby("bin", observed=True)
-            .agg(
-                center=("calibration_x_value", "mean"),
-                score=("target", "mean"),
-                count=("target", "count"),
-                x_min=("calibration_x_value", "min"),
-                x_max=("calibration_x_value", "max"),
-            )
-            .reset_index(drop=True)
-        )
-        grouped = grouped[grouped["count"] >= int(min_bin_obs)].sort_values("center")
-        if grouped.empty:
-            raise ValueError("All calibration bins were dropped. Lower min_bin_obs or n_bins.")
-        centers = grouped["center"].astype(float).values
-        scores = grouped["score"].astype(float).values
-        if enforce_monotonic:
-            scores = np.maximum.accumulate(scores)
-            grouped["score"] = scores
-        fitted_data = {
-            "centers": centers,
-            "scores": scores,
-            "bin_summary": grouped,
-        }
-
-    elif method == "kernel":
-        if fitted_bandwidth is None:
-            x_std = np.nanstd(x, ddof=1) if len(x) > 1 else 0.0
-            fitted_bandwidth = (
-                1.06 * x_std * (len(x) ** (-1 / 5))
-                if x_std > 0
-                else max(float(np.nanmedian(np.abs(x))), 1.0)
-            )
-        fitted_data = {"bandwidth": float(fitted_bandwidth)}
-
-    elif method == "spline":
-        grouped = (
-            calibration_df.groupby("calibration_x_value", as_index=False)
-            .agg(score=("target", "mean"), count=("target", "count"))
-            .sort_values("calibration_x_value")
-        )
-        centers = grouped["calibration_x_value"].astype(float).values
-        scores = grouped["score"].astype(float).values
-        if enforce_monotonic:
-            scores = np.maximum.accumulate(scores)
-            grouped["score"] = scores
-        spline_obj = None
-        if len(centers) >= 4:
-            try:
-                from scipy.interpolate import UnivariateSpline
-                smoothing = 0.0 if spline_smoothing is None else spline_smoothing
-                spline_obj = UnivariateSpline(centers, scores, s=smoothing, ext=3)
-            except Exception:
-                spline_obj = None
-        fitted_data = {
-            "centers": centers,
-            "scores": scores,
-            "spline_obj": spline_obj,
-            "bin_summary": grouped,
-        }
-
-    elif method == "isotonic":
-        try:
-            from sklearn.isotonic import IsotonicRegression
-        except Exception as exc:
-            raise ImportError(
-                "method='isotonic' requires sklearn.isotonic.IsotonicRegression."
-            ) from exc
-        y_min = float(np.nanmin(y))
-        y_max = float(np.nanmax(y))
-        iso = IsotonicRegression(
-            y_min=y_min,
-            y_max=y_max,
-            increasing=True,
-            out_of_bounds="clip",
-        )
-        iso.fit(x, y)
-        fitted_data = {"isotonic_obj": iso}
-
-    else:
-        raise ValueError(
-            "method must be 'equal_width_bins', 'equal_frequency_bins', "
-            "'quantile_bins', 'kernel', 'spline', or 'isotonic'."
-        )
-
-    metadata = {
-        "factor": factor,
-        "calibration_x": calibration_x,
-        "target_min": float(np.nanmin(y)),
-        "target_max": float(np.nanmax(y)),
-        "target_mean": float(np.nanmean(y)),
-        "x_min": float(np.nanmin(x)),
-        "x_max": float(np.nanmax(x)),
-        "z_pred_min": float(calibration_df["z_pred"].min()),
-        "z_pred_max": float(calibration_df["z_pred"].max()),
-        "n_bins": n_bins,
-        "min_bin_obs": min_bin_obs,
-        "bandwidth": fitted_bandwidth,
-        "spline_smoothing": spline_smoothing,
-        "enforce_monotonic": enforce_monotonic,
-    }
-    metadata.update(dict(metadata_extra or {}))
-
-    calibration_function = EmpiricalCalibrationFunction(
-        method=method,
-        calibration_target=calibration_target,
-        x_train=x,
-        y_train=y,
-        fitted_data=fitted_data,
-        confidence_transform=confidence_transform,
-        metadata=metadata,
-    )
-    return calibration_function
-
-
-def fit_empirical_calibration_function(
-    predicted_returns,
-    realized_returns,
-    pi,
-    sigma,
-    method="equal_frequency_bins",
-    calibration_target="sign_success",
-    n_bins=5,
-    min_bin_obs=5,
-    bandwidth=None,
-    spline_smoothing=None,
-    enforce_monotonic=False,
-    confidence_transform="auto",
-    factor=None,
-    calibration_x="signed",
-):
-    """
-    Fit one empirical calibration function from one supplied historical sample.
-
-    This is the low-level fitting utility used by the walk-forward factor
-    wrapper. It does not choose the historical window itself. The caller is
-    responsible for supplying only the observations that are permissible for
-    the intended prediction date.
+    """Fit C_f(z) and produce calibrated views by reusing the RF module.
 
     Parameters
     ----------
-    predicted_returns, realized_returns : pandas.Series
-        Forecasted and realized raw returns indexed by realized-return month.
-
-    pi, sigma : pandas.Series
-        Progressive equilibrium mean and volatility indexed by information
-        month. For a prediction dated ``t+1``, ``compute_prediction_z_scores``
-        uses ``Pi_t`` and ``sigma_t``.
-
+    predicted_returns_df : pandas.DataFrame
+        Raw RF forecasts, optionally with MultiIndex columns
+        ``(half_life_label, view)``.
+    view_returns_df : pandas.DataFrame
+        Realized returns for every requested view portfolio. Relative view
+        columns must already exist, for example ``HML_minus_CMA``.
+    view_names : sequence of str
+        Views to calibrate.
+    half_life : float or None
+        Half-life used for equilibrium statistics.
+    half_life_label : str or None
+        Label selected from MultiIndex prediction columns.
+    rf_api : RegimesRFApi or None
+        Preloaded RF API. If omitted, it is imported automatically.
+    rf_module_name : str or None
+        Explicit RF module name used when ``rf_api`` is not supplied.
+    equilibrium_method : str
+        Equilibrium method passed to the existing RF functions.
+    equilibrium_min_periods : int
+        Minimum observations for equilibrium statistics.
     method : str
-        ``equal_width_bins``, ``equal_frequency_bins``/``quantile_bins``,
-        ``kernel``, ``spline``, or ``isotonic``.
-
+        Empirical calibration method, such as equal-frequency bins, kernel,
+        spline, equal-width bins, or isotonic.
     calibration_target : str
-        Observation-level performance target:
-
-        ``sign_success``
-            1 when ``sign(z_pred) == sign(z_real)``, otherwise 0.
-
-        ``da_centered``
-            ``sign_success - 0.5``.
-
-        ``dp_bl``
-            ``sign(z_pred) * z_real``.
-
-        ``negative_abs_error``
-            ``-|z_pred-z_real|``.
-
-        ``negative_squared_error``
-            ``-(z_pred-z_real)^2``.
-
-        ``abs_realized_z``
-            ``|z_real|``.
-
+        Historical performance target used to estimate C_f(z).
     calibration_x : {'signed', 'absolute'}
-        Input on the x-axis of the fitted function:
-
-        ``signed``
-            ``x = z_pred``. Reliability may differ between negative and
-            positive forecast deviations.
-
-        ``absolute``
-            ``x = |z_pred|``. Reliability depends only on signal magnitude.
-
+        Input used by the empirical calibration function. ``signed`` uses
+        z_pred directly; ``absolute`` uses |z_pred|.
+    calibration_min_history : int
+        Minimum number of completed historical prediction/realization pairs
+        required before a walk-forward calibration function is fitted.
+    calibration_window : int or None
+        Number of most recent completed calibration observations to use. None
+        uses an expanding history. Every fit remains strictly prior to the
+        prediction month.
+    n_bins, min_bin_obs, bandwidth, spline_smoothing : optional
+        Calibration-method controls passed through unchanged.
+    enforce_monotonic : bool
+        Whether the calibration fit should be constrained to be monotonic.
     confidence_transform : str
-        Stored on the fitted object and applied later by
-        :meth:`EmpiricalCalibrationFunction.to_confidence`.
+        Transformation from empirical calibration score to gamma.
+    clip_gamma : bool
+        Whether confidence is clipped to [0, 1].
 
     Returns
     -------
-    calibration_function : EmpiricalCalibrationFunction
-    calibration_df : pandas.DataFrame
-        Observation-level aligned data used in the fit.
-    """
-    calibration_x = _normalize_calibration_x(calibration_x)
-    calibration_df = _prepare_calibration_dataframe(
-        predicted_returns=predicted_returns,
-        realized_returns=realized_returns,
-        pi=pi,
-        sigma=sigma,
-        calibration_target=calibration_target,
-        calibration_x=calibration_x,
-    )
-    if calibration_df.empty:
-        raise ValueError("No valid aligned prediction/equilibrium observations for calibration.")
+    dict
+        Calibration functions, calibration data, summary, raw predictions,
+        calibrated views, gamma, detailed diagnostics, and metadata.
 
-    calibration_function = _fit_empirical_calibration_from_dataframe(
-        calibration_df=calibration_df,
+    Notes
+    -----
+    This function does not implement a second calibration model. It is a thin
+    orchestration layer around the existing REGIMES functions.
+
+    Examples
+    --------
+    >>> calibration = prepare_bl_calibration(
+    ...     predicted_returns_df=monthly_predictions_df_prod,
+    ...     view_returns_df=ff6_df_rel,
+    ...     view_names=view_names,
+    ...     half_life=None,
+    ...     half_life_label="no_time_decay",
+    ...     rf_api=rf_api,
+    ... )
+    """
+    rf_api = rf_api or load_regimes_rf_functions(rf_module_name)
+    views = list(view_names)
+    raw = _extract_label(predicted_returns_df, half_life_label)[views]
+    realized = _month_end(view_returns_df[views]).astype(float)
+
+    cal_fns, cal_data, cal_summary = rf_api.fit_empirical_calibration_functions_by_factor(
+        predictions_df=raw,
+        returns_df=realized,
+        half_life=half_life,
+        equilibrium_method=equilibrium_method,
+        equilibrium_min_periods=equilibrium_min_periods,
+        factor_cols=views,
+        half_life_label=None,
         method=method,
         calibration_target=calibration_target,
         calibration_x=calibration_x,
+        calibration_min_history=calibration_min_history,
+        calibration_window=calibration_window,
         n_bins=n_bins,
         min_bin_obs=min_bin_obs,
         bandwidth=bandwidth,
         spline_smoothing=spline_smoothing,
         enforce_monotonic=enforce_monotonic,
         confidence_transform=confidence_transform,
-        factor=factor,
     )
-    return calibration_function, calibration_df
 
-
-def fit_empirical_calibration_functions_by_factor(
-    predictions_df,
-    returns_df,
-    half_life=None,
-    equilibrium_method="auto",
-    equilibrium_min_periods=12,
-    factor_cols=None,
-    half_life_label=None,
-    method="equal_frequency_bins",
-    calibration_target="sign_success",
-    n_bins=5,
-    min_bin_obs=5,
-    bandwidth=None,
-    spline_smoothing=None,
-    enforce_monotonic=False,
-    confidence_transform="auto",
-    calibration_x="signed",
-    calibration_min_history=24,
-    calibration_window=None,
-):
-    """
-    Fit factor-specific empirical calibration functions without look-ahead.
-
-    Intended purpose
-    ----------------
-    The Random Forest predictions are already generated out of sample. This
-    function adds a second, separate walk-forward layer that estimates how
-    reliable those historical predictions were. For each factor ``f`` and each
-    prediction month ``d``, it builds a date-specific calibration function:
-
-        C_f,d(x)
-
-    using only completed prediction/realization pairs with dates strictly
-    earlier than ``d``. This strict-prior rule is essential: fitting one curve
-    on the full set of out-of-sample RF predictions and applying it
-    retrospectively would leak future realized outcomes into historical
-    confidence estimates.
-
-    Timing convention
-    -----------------
-    Predictions and realized returns are indexed by realized-return month
-    ``t+1``. Equilibrium statistics are indexed by information month ``t``:
-
-        z_pred,t+1 = (r_hat_t+1 - Pi_t) / sigma_t
-        z_real,t+1 = (r_t+1     - Pi_t) / sigma_t
-
-    For a calibration function associated with prediction date ``d``, the
-    training sample is restricted to rows satisfying:
-
-        historical_prediction_date < d
-
-    Thus the realization at ``d`` is not used until the calibration function
-    for the following month.
-
-    Walk-forward process for each factor and prediction date
-    --------------------------------------------------------
-    1. Select one half-life prediction block when ``predictions_df`` has
-       MultiIndex columns ``(half_life_label, factor)``.
-    2. Compute progressive ``Pi`` and ``sigma`` from the realized-return
-       history using the requested equilibrium settings.
-    3. Build one observation-level table containing predictions, realizations,
-       information dates, ``Pi``, ``sigma``, ``z_pred``, ``z_real``, the
-       calibration x-value, and the calibration target.
-    4. For current prediction date ``d``, retain only rows dated before ``d``.
-    5. If ``calibration_window`` is numeric, keep only the most recent number
-       of valid historical rows; otherwise use the full expanding history.
-    6. Require at least ``calibration_min_history`` valid observations.
-    7. Fit the requested bins/kernel/spline/isotonic estimator on that strictly
-       historical sample and store it under
-       ``calibration_functions[factor][d]``.
-    8. Record a date-level audit row, including training start/end, sample
-       count, status, and the ``strictly_prior`` check.
-
-    Calibration input
-    -----------------
-    ``calibration_x='signed'``
-        Fit against ``z_pred``. The reliability curve may be asymmetric across
-        negative and positive signals.
-
-    ``calibration_x='absolute'``
-        Fit against ``|z_pred|``. Positive and negative signals of the same
-        magnitude share a calibration curve.
-
-    Minimum history and optional window
-    -----------------------------------
-    ``calibration_min_history=24`` means that the first 24 completed valid
-    prediction outcomes are used only to initialize calibration. The first
-    confidence-calibrated view occurs at the next valid prediction month.
-
-    ``calibration_window=None`` uses an expanding history. A positive integer,
-    for example 120, uses only the latest 120 valid completed observations.
-
-    No full-sample, backfilled, or arbitrary-confidence fallback is used when
-    history is insufficient. The corresponding stored function is ``None`` and
-    downstream calibrated views remain NaN for those dates.
-
-    Parameters
-    ----------
-    predictions_df : pandas.DataFrame
-        Predicted raw returns indexed by prediction month. Columns may be
-        factors directly or a MultiIndex ``(half_life_label, factor)``.
-
-    returns_df : pandas.DataFrame
-        Realized raw factor/view returns indexed by month.
-
-    half_life, equilibrium_method, equilibrium_min_periods
-        Settings used to recompute the progressive equilibrium statistics.
-
-    factor_cols : sequence or None
-        Factors to calibrate. Defaults to common prediction/return columns.
-
-    half_life_label : str or None
-        Required when multiple top-level half-life labels are present.
-
-    method, calibration_target, n_bins, min_bin_obs, bandwidth,
-    spline_smoothing, enforce_monotonic, confidence_transform
-        Passed to the low-level empirical calibration fitter.
-
-    calibration_x : {'signed', 'absolute'}, default 'signed'
-        Definition of the calibration x-axis.
-
-    calibration_min_history : int, default 24
-        Minimum valid strictly historical observations required to fit a
-        date-specific function.
-
-    calibration_window : int or None, default None
-        Number of most recent strictly historical observations used. ``None``
-        means expanding history.
-
-    Returns
-    -------
-    calibration_functions : dict
-        A nested mapping ``factor -> prediction_date -> calibration function``.
-        Dates with insufficient history or failed fits map to ``None``. A
-        ``'__metadata__'`` entry stores global configuration.
-
-    calibration_data : dict
-        Mapping factor -> full observation-level calibration DataFrame. These
-        tables are descriptive inputs; each date-specific fit selects only the
-        rows allowed by the strict walk-forward rule.
-
-    summary_df : pandas.DataFrame
-        MultiIndex ``(factor, prediction_date)`` audit table containing status,
-        training dates, number of observations, strict-prior validation, fit
-        metadata, and any fitting error.
-
-    Notes
-    -----
-    This function does not recompute or retrain Random Forest forecasts. It
-    consumes the existing out-of-sample prediction DataFrame and corrects only
-    the empirical confidence-calibration layer.
-    """
-    calibration_x = _normalize_calibration_x(calibration_x)
-    calibration_min_history = int(calibration_min_history)
-    if calibration_min_history <= 0:
-        raise ValueError("calibration_min_history must be a positive integer.")
-    if calibration_window is not None:
-        calibration_window = int(calibration_window)
-        if calibration_window <= 0:
-            raise ValueError("calibration_window must be None or a positive integer.")
-        if calibration_window < calibration_min_history:
-            raise ValueError(
-                "calibration_window cannot be smaller than calibration_min_history."
-            )
-
-    preds = predictions_df.copy()
-    if isinstance(preds.columns, pd.MultiIndex):
-        labels = list(preds.columns.get_level_values(0).unique())
-        if half_life_label is None:
-            if len(labels) != 1:
-                raise ValueError("predictions_df has MultiIndex columns. Provide half_life_label.")
-            half_life_label = labels[0]
-        if half_life_label not in labels:
-            raise KeyError(
-                f"half_life_label={half_life_label!r} not found. Available labels: {labels}"
-            )
-        preds = preds.xs(half_life_label, axis=1, level=0)
-
-    returns = _month_end_index(returns_df).astype(float)
-    preds = _month_end_index(preds).astype(float)
-
-    if factor_cols is None:
-        factor_cols = [c for c in preds.columns if c in returns.columns]
-    else:
-        factor_cols = list(factor_cols)
-    if not factor_cols:
-        raise ValueError("No common factors were found between predictions_df and returns_df.")
-
-    missing_pred = [f for f in factor_cols if f not in preds.columns]
-    missing_real = [f for f in factor_cols if f not in returns.columns]
-    if missing_pred:
-        raise KeyError(f"Factors missing from predictions_df: {missing_pred}")
-    if missing_real:
-        raise KeyError(f"Factors missing from returns_df: {missing_real}")
-
-    pi_df, sigma_df = compute_equilibrium_stats(
-        returns[factor_cols],
+    calibrated, gamma, details = rf_api.compute_confidence_calibrated_views(
+        predicted_returns_df=raw,
+        returns_df=realized,
+        calibration_functions=cal_fns,
         half_life=half_life,
-        method=equilibrium_method,
-        min_periods=equilibrium_min_periods,
+        equilibrium_method=equilibrium_method,
+        equilibrium_min_periods=equilibrium_min_periods,
+        factor_cols=views,
+        half_life_label=None,
+        clip_gamma=clip_gamma,
     )
 
-    calibration_functions = {
-        "__metadata__": {
-            "walk_forward": True,
-            "half_life": half_life,
-            "half_life_label": half_life_label,
-            "equilibrium_method": equilibrium_method,
-            "equilibrium_min_periods": equilibrium_min_periods,
-            "method": method,
-            "calibration_target": calibration_target,
-            "calibration_x": calibration_x,
-            "calibration_min_history": calibration_min_history,
-            "calibration_window": calibration_window,
-            "confidence_transform": confidence_transform,
-        }
+    return {
+        "calibration_functions": cal_fns,
+        "calibration_data": cal_data,
+        "calibration_summary": cal_summary,
+        "raw_predictions": raw,
+        "calibrated_views": calibrated,
+        "gamma": gamma,
+        "view_details": details,
+        "view_returns": realized,
+        "view_names": views,
+        "half_life": half_life,
+        "half_life_label": half_life_label,
+        "calibration_method": method,
+        "calibration_target": calibration_target,
+        "calibration_x": calibration_x,
+        "calibration_min_history": calibration_min_history,
+        "calibration_window": calibration_window,
+        "confidence_transform": confidence_transform,
     }
-    calibration_data = {}
-    summary_rows = []
-
-    for factor in factor_cols:
-        full_cal_df = _prepare_calibration_dataframe(
-            predicted_returns=preds[factor],
-            realized_returns=returns[factor],
-            pi=pi_df[factor],
-            sigma=sigma_df[factor],
-            calibration_target=calibration_target,
-            calibration_x=calibration_x,
-        )
-        calibration_data[factor] = full_cal_df
-        calibration_functions[factor] = {}
-
-        prediction_dates = pd.DatetimeIndex(preds[factor].dropna().index).sort_values()
-        for prediction_date in prediction_dates:
-            prediction_date = pd.Timestamp(prediction_date).to_period("M").to_timestamp("M")
-            historical = full_cal_df.loc[full_cal_df.index < prediction_date].copy()
-            if calibration_window is not None:
-                historical = historical.tail(calibration_window)
-
-            n_history = int(len(historical))
-            training_start = historical.index.min() if n_history else pd.NaT
-            training_end = historical.index.max() if n_history else pd.NaT
-            strictly_prior = bool(pd.isna(training_end) or training_end < prediction_date)
-
-            base_summary = {
-                "factor": factor,
-                "prediction_date": prediction_date,
-                "info_date": (
-                    prediction_date - pd.offsets.MonthEnd(1)
-                ).to_period("M").to_timestamp("M"),
-                "method": str(method).lower(),
-                "calibration_target": calibration_target,
-                "calibration_x": calibration_x,
-                "confidence_transform": confidence_transform,
-                "calibration_min_history": calibration_min_history,
-                "calibration_window": calibration_window,
-                "n_training_obs": n_history,
-                "training_start": training_start,
-                "training_end": training_end,
-                "strictly_prior": strictly_prior,
-                "status": None,
-                "error": None,
-            }
-
-            if prediction_date not in full_cal_df.index:
-                calibration_functions[factor][prediction_date] = None
-                base_summary["status"] = "current_z_or_target_unavailable"
-                summary_rows.append(base_summary)
-                continue
-
-            if n_history < calibration_min_history:
-                calibration_functions[factor][prediction_date] = None
-                base_summary["status"] = "insufficient_history"
-                summary_rows.append(base_summary)
-                continue
-
-            if not strictly_prior:
-                calibration_functions[factor][prediction_date] = None
-                base_summary["status"] = "timing_violation"
-                base_summary["error"] = "Calibration training end is not strictly before prediction date."
-                summary_rows.append(base_summary)
-                continue
-
-            try:
-                cal_fn = _fit_empirical_calibration_from_dataframe(
-                    calibration_df=historical,
-                    method=method,
-                    calibration_target=calibration_target,
-                    calibration_x=calibration_x,
-                    n_bins=n_bins,
-                    min_bin_obs=min_bin_obs,
-                    bandwidth=bandwidth,
-                    spline_smoothing=spline_smoothing,
-                    enforce_monotonic=enforce_monotonic,
-                    confidence_transform=confidence_transform,
-                    factor=factor,
-                    metadata_extra={
-                        "prediction_date": prediction_date,
-                        "training_start": training_start,
-                        "training_end": training_end,
-                        "n_training_obs": n_history,
-                        "strictly_prior": strictly_prior,
-                        "calibration_min_history": calibration_min_history,
-                        "calibration_window": calibration_window,
-                        "half_life": half_life,
-                        "half_life_label": half_life_label,
-                        "equilibrium_method": equilibrium_method,
-                        "equilibrium_min_periods": equilibrium_min_periods,
-                    },
-                )
-                calibration_functions[factor][prediction_date] = cal_fn
-                base_summary.update(cal_fn.summary())
-                base_summary["status"] = "ok"
-            except Exception as exc:
-                calibration_functions[factor][prediction_date] = None
-                base_summary["status"] = "fit_failed"
-                base_summary["error"] = str(exc)
-
-            summary_rows.append(base_summary)
-
-    summary_df = pd.DataFrame(summary_rows)
-    if not summary_df.empty:
-        summary_df = (
-            summary_df
-            .set_index(["factor", "prediction_date"])
-            .sort_index()
-        )
-    return calibration_functions, calibration_data, summary_df
 
 
-def compute_confidence_calibrated_views(
-    predicted_returns_df,
-    returns_df,
-    calibration_functions,
-    half_life=None,
+# -----------------------------------------------------------------------------
+# 5. Progressive prior and covariance
+# -----------------------------------------------------------------------------
+
+def compute_asset_prior_series(
+    asset_returns_df: pd.DataFrame,
+    half_life: Optional[float],
+    rf_api: RegimesRFApi,
     equilibrium_method="auto",
     equilibrium_min_periods=12,
-    factor_cols=None,
-    half_life_label=None,
-    clip_gamma=True,
 ):
-    """
-    Evaluate walk-forward calibration functions and construct BL-style views.
-
-    Purpose
-    -------
-    This function is the application stage of empirical calibration. The
-    fitting stage has already created a factor/date-specific object
-    ``C_f,d(x)`` using only completed outcomes strictly before prediction date
-    ``d``. This function does not refit calibration curves. For each current
-    factor/date it:
-
-    1. computes the equilibrium-relative RF signal ``z_pred``;
-    2. applies the signed or absolute x-transform recorded by the fitted object;
-    3. retrieves and evaluates ``calibration_functions[factor][date]``;
-    4. maps the empirical score into confidence ``gamma`` through
-       ``cal_fn.to_confidence``;
-    5. shrinks the raw RF forecast toward equilibrium:
-
-           Q_d = Pi_{d-1} + gamma_d * (r_hat_d - Pi_{d-1}).
-
-    What changed from the earlier implementation
-    --------------------------------------------
-    The previous implementation used one full-sample calibration function per
-    factor for every historical date. The revised implementation retrieves a
-    date-specific function, eliminating look-ahead in the confidence layer.
-    It also reads ``calibration_x`` from the fitted object so signed/absolute
-    fitting and evaluation cannot become inconsistent.
-
-    Timing convention
-    -----------------
-    Predictions are indexed by realized-return month ``t+1``. For each
-    prediction date, ``Pi_t`` and ``sigma_t`` are taken from the preceding
-    month-end. The realized return at ``t+1`` is not used to compute the view;
-    it is included in ``details_df`` only for historical diagnostics.
-
-    Confidence transformation
-    -------------------------
-    The raw calibration score is target-specific. ``to_confidence`` applies
-    the transform stored on the calibration object. Under ``auto``:
-
-    - sign_success -> identity clip;
-    - da_centered -> add 0.5 and clip;
-    - dp_bl -> logistic;
-    - negative absolute/squared error -> exponential decay;
-    - abs_realized_z -> min-max.
+    """Compute progressive equilibrium means and volatilities for assets.
 
     Parameters
     ----------
-    predicted_returns_df : pandas.DataFrame
-        Raw RF predictions indexed by realized-return month. Columns may be
-        factors or MultiIndex ``(half_life_label, factor)``.
-
-    returns_df : pandas.DataFrame
-        Historical realized returns used to compute equilibrium statistics and
-        optional realized-z diagnostics. The current realization is never used
-        in the current view calculation.
-
-    calibration_functions : dict
-        Nested mapping returned by
-        :func:`fit_empirical_calibration_functions_by_factor`.
-
-    half_life, equilibrium_method, equilibrium_min_periods
-        Equilibrium settings. These should match the settings used when fitting
-        the calibration functions.
-
-    factor_cols : sequence or None
-        Factors to process. Defaults to common prediction/return/calibration
-        factors.
-
-    half_life_label : str or None
-        Prediction block selected when columns are MultiIndex.
-
-    clip_gamma : bool
-        Apply a final numerical clip to [0, 1].
+    asset_returns_df : pandas.DataFrame
+        Realized returns for optimization assets.
+    half_life : float or None
+        EWMA half-life. None implies expanding historical statistics under
+        ``equilibrium_method='auto'``.
+    rf_api : RegimesRFApi
+        Existing RF function interface.
+    equilibrium_method : str
+        ``auto``, ``expanding``, or ``ewma`` as supported by the RF module.
+    equilibrium_min_periods : int
+        Minimum observations before estimates are available.
 
     Returns
     -------
-    views_df : pandas.DataFrame
-        Confidence-calibrated views, indexed by prediction month.
+    tuple[pandas.DataFrame, pandas.DataFrame]
+        Progressive equilibrium means Pi_t and volatilities sigma_t.
 
-    gamma_df : pandas.DataFrame
-        Empirical confidence values.
+    Examples
+    --------
+    >>> prior_df, prior_sigma_df = compute_asset_prior_series(
+    ...     ff6_df_rel[asset_names], None, rf_api
+    ... )
+    """
+    assets = _month_end(asset_returns_df).astype(float)
+    return rf_api.compute_equilibrium_stats(
+        assets,
+        half_life=half_life,
+        method=equilibrium_method,
+        min_periods=equilibrium_min_periods,
+    )
 
-    details_df : pandas.DataFrame
-        Long-form audit table with prediction, realized return, equilibrium
-        inputs, z-scores, calibration x-value, score, gamma, final view,
-        calibration training dates, sample count, status, and strict-prior flag.
+
+def compute_progressive_covariance(
+    returns_df: pd.DataFrame,
+    half_life: Optional[float] = None,
+    method: str = "auto",
+    min_periods: int = 60,
+    ridge: float = 1e-10,
+):
+    """Compute covariance matrices available at each information month t.
+
+    Parameters
+    ----------
+    returns_df : pandas.DataFrame
+        Realized optimization-asset returns.
+    half_life : float or None
+        Half-life used when EWMA covariance is selected.
+    method : {'auto', 'expanding', 'ewma'}
+        ``auto`` chooses expanding covariance when half_life is None and EWMA
+        otherwise.
+    min_periods : int
+        Minimum complete observations required.
+    ridge : float
+        Small diagonal regularization added to every covariance matrix.
+
+    Returns
+    -------
+    dict[pandas.Timestamp, pandas.DataFrame]
+        Mapping from information month t to Sigma_t.
 
     Notes
     -----
-    Dates without a valid date-specific function remain NaN. In particular,
-    the initial ``calibration_min_history`` observations are intentionally not
-    backfilled with full-sample or arbitrary confidence values.
+    Every matrix uses only observations available through its dictionary key.
+
+    Examples
+    --------
+    >>> covariance_by_date = compute_progressive_covariance(
+    ...     ff6_df_rel[asset_names], half_life=None, min_periods=60
+    ... )
     """
-    preds = predicted_returns_df.copy()
-    if isinstance(preds.columns, pd.MultiIndex):
-        labels = list(preds.columns.get_level_values(0).unique())
-        if half_life_label is None:
-            if len(labels) != 1:
-                raise ValueError("predicted_returns_df has MultiIndex columns. Provide half_life_label.")
-            half_life_label = labels[0]
-        if half_life_label not in labels:
-            raise KeyError(
-                f"half_life_label={half_life_label!r} not found. Available labels: {labels}"
-            )
-        preds = preds.xs(half_life_label, axis=1, level=0)
-
-    preds = _month_end_index(preds).astype(float)
-    returns = _month_end_index(returns_df).astype(float)
-
-    metadata = calibration_functions.get("__metadata__", {})
-    if metadata and not metadata.get("walk_forward", False):
-        raise ValueError("calibration_functions does not declare walk-forward calibration metadata.")
-
-    available_calibration_factors = [
-        k for k in calibration_functions.keys() if k != "__metadata__"
-    ]
-    if factor_cols is None:
-        factor_cols = [
-            c for c in preds.columns
-            if c in returns.columns and c in available_calibration_factors
-        ]
-    else:
-        factor_cols = list(factor_cols)
-    if not factor_cols:
-        raise ValueError("No common calibrated factors were found.")
-
-    pi_df, sigma_df = compute_equilibrium_stats(
-        returns[factor_cols],
-        half_life=half_life,
-        method=equilibrium_method,
-        min_periods=equilibrium_min_periods,
-    )
-
-    views_df = pd.DataFrame(index=preds.index, columns=factor_cols, dtype=float)
-    gamma_df = pd.DataFrame(index=preds.index, columns=factor_cols, dtype=float)
-    detail_rows = []
-
-    for factor in factor_cols:
-        if factor not in calibration_functions:
-            raise KeyError(f"Missing calibration functions for factor '{factor}'.")
-        factor_functions = calibration_functions[factor]
-
-        for pred_date, pred_value in preds[factor].dropna().items():
-            pred_date = pd.Timestamp(pred_date).to_period("M").to_timestamp("M")
-            info_date = (
-                pred_date - pd.offsets.MonthEnd(1)
-            ).to_period("M").to_timestamp("M")
-
-            row = {
-                "prediction_date": pred_date,
-                "info_date": info_date,
-                "factor": factor,
-                "prediction": float(pred_value),
-                "realized_return": (
-                    float(returns.loc[pred_date, factor])
-                    if pred_date in returns.index and pd.notna(returns.loc[pred_date, factor])
-                    else np.nan
-                ),
-                "pi": np.nan,
-                "sigma": np.nan,
-                "z_pred": np.nan,
-                "z_real": np.nan,
-                "calibration_x": None,
-                "calibration_x_value": np.nan,
-                "calibration_score": np.nan,
-                "gamma": np.nan,
-                "view": np.nan,
-                "calibration_method": None,
-                "calibration_target": None,
-                "confidence_transform": None,
-                "calibration_training_start": pd.NaT,
-                "calibration_training_end": pd.NaT,
-                "calibration_n_obs": np.nan,
-                "strictly_prior": np.nan,
-                "status": None,
-            }
-
-            if info_date not in pi_df.index or info_date not in sigma_df.index:
-                row["status"] = "equilibrium_date_unavailable"
-                detail_rows.append(row)
-                continue
-
-            pi_t = pi_df.loc[info_date, factor]
-            sigma_t = sigma_df.loc[info_date, factor]
-            row["pi"] = pi_t
-            row["sigma"] = sigma_t
-            if pd.isna(pi_t) or pd.isna(sigma_t) or sigma_t == 0:
-                row["status"] = "equilibrium_stats_unavailable"
-                detail_rows.append(row)
-                continue
-
-            z_pred = (pred_value - pi_t) / sigma_t
-            row["z_pred"] = z_pred
-            if pred_date in returns.index and pd.notna(returns.loc[pred_date, factor]):
-                row["z_real"] = (returns.loc[pred_date, factor] - pi_t) / sigma_t
-
-            cal_fn = factor_functions.get(pred_date, None)
-            if cal_fn is None:
-                row["status"] = "calibration_function_unavailable"
-                detail_rows.append(row)
-                continue
-
-            calibration_x = _normalize_calibration_x(
-                cal_fn.metadata.get("calibration_x", metadata.get("calibration_x", "signed"))
-            )
-            x_value = z_pred if calibration_x == "signed" else abs(z_pred)
-            score = cal_fn(x_value)
-            gamma = cal_fn.to_confidence(score)
-            if clip_gamma and pd.notna(gamma):
-                gamma = float(np.clip(gamma, 0.0, 1.0))
-            view = pi_t + gamma * (pred_value - pi_t) if pd.notna(gamma) else np.nan
-
-            training_start = cal_fn.metadata.get("training_start", pd.NaT)
-            training_end = cal_fn.metadata.get("training_end", pd.NaT)
-            strictly_prior = bool(pd.isna(training_end) or pd.Timestamp(training_end) < pred_date)
-
-            views_df.loc[pred_date, factor] = view
-            gamma_df.loc[pred_date, factor] = gamma
-
-            row.update({
-                "calibration_x": calibration_x,
-                "calibration_x_value": x_value,
-                "calibration_score": score,
-                "gamma": gamma,
-                "view": view,
-                "calibration_method": cal_fn.method,
-                "calibration_target": cal_fn.calibration_target,
-                "confidence_transform": cal_fn.confidence_transform,
-                "calibration_training_start": training_start,
-                "calibration_training_end": training_end,
-                "calibration_n_obs": cal_fn.metadata.get("n_training_obs", len(cal_fn.x_train)),
-                "strictly_prior": strictly_prior,
-                "status": "ok" if strictly_prior else "timing_violation",
-            })
-            detail_rows.append(row)
-
-    details_df = pd.DataFrame(detail_rows)
-    if not details_df.empty:
-        details_df = details_df.sort_values(["factor", "prediction_date"]).reset_index(drop=True)
-
-    return views_df, gamma_df, details_df
+    returns = _month_end(returns_df).astype(float)
+    method = ("ewma" if half_life is not None else "expanding") if method == "auto" else method
+    output = {}
+    for i, date in enumerate(returns.index):
+        sample = returns.iloc[: i + 1].dropna(how="any")
+        if len(sample) < min_periods:
+            continue
+        if method == "expanding":
+            cov = sample.cov()
+        elif method == "ewma":
+            if half_life is None:
+                raise ValueError("EWMA covariance requires half_life.")
+            long_cov = sample.ewm(
+                halflife=half_life, adjust=False, min_periods=min_periods
+            ).cov()
+            last_date = long_cov.index.get_level_values(0).max()
+            cov = long_cov.xs(last_date, level=0)
+            cov = cov.reindex(index=returns.columns, columns=returns.columns)
+        else:
+            raise ValueError("method must be auto, expanding, or ewma.")
+        output[date] = cov + ridge * np.eye(len(cov))
+    return output
 
 
-# ============================================================
-# 9. Pooled equilibrium-relative forecast evaluation
-# ============================================================
+# -----------------------------------------------------------------------------
+# 6. Idzorek Omega and Black-Litterman posterior
+# -----------------------------------------------------------------------------
 
-def pooled_bl_forecast_evaluation(
-    predictions_df,
-    ff6_df_rel,
-    half_life=None,
-    equilibrium_method="auto",
-    equilibrium_min_periods=12,
-    factors=None,
-    start=None,
-    end=None,
-    n_quantiles=10,
-    drop_zero_signs=True,
+def idzorek_omega(
+    covariance: pd.DataFrame,
+    p_matrix: pd.DataFrame,
+    confidences,
+    tau: float = 0.05,
+    confidence_floor: float = 1e-6,
+    confidence_ceiling: float = 1 - 1e-6,
 ):
-    """
-    Evaluate pooled out-of-sample forecasts in raw-return and
-    Black-Litterman equilibrium-relative space.
-
-    This function extends ``pooled_rmse_vs_realized_std`` by evaluating the
-    forecast relative to the progressive equilibrium mean and volatility.
-    Predictions are indexed by realized return month ``t+1`` and are compared
-    with equilibrium statistics known at the previous month-end ``t``:
-
-        z_pred,t+1 = (r_hat_{t+1} - Pi_t) / sigma_t
-        z_real,t+1 = (r_{t+1}     - Pi_t) / sigma_t
-
-    ``Pi_t`` and ``sigma_t`` are computed using only information available
-    through month ``t``. With ``equilibrium_method='auto'``, expanding
-    statistics are used when ``half_life=None`` and EWMA statistics are used
-    when ``half_life`` is numeric.
-
-    Returned metrics, in column order
-    ---------------------------------
-    IC_z
-        Pearson Information Coefficient between ``z_pred`` and ``z_real``.
-
-    IC
-        Safe Pearson Information Coefficient between raw predicted and
-        realized returns.
-
-    rank_IC
-        Spearman rank correlation between raw predicted and realized returns.
-
-    bias
-        Mean raw forecast error, ``mean(predicted - realized)``.
-
-    rmse
-        Root Mean Squared Error of raw predicted returns relative to realized
-        returns.
-
-    realized_std
-        Sample standard deviation of the aligned realized raw returns, using
-        ``ddof=1``.
-
-    rmse_over_realized_std
-        Scale-free raw-return forecast error, ``rmse / realized_std``. Values
-        below 1 indicate that RMSE is smaller than the realized return
-        volatility over the same aligned observations.
-
-    corr_pred_real
-        Ordinary Pearson correlation between raw predicted and realized
-        returns. It is normally numerically identical to ``IC`` but is kept as
-        an explicit descriptive alias.
-
-    DA_centered
-        Equilibrium-relative directional accuracy minus 0.5.
-
-    DP_BL
-        Black-Litterman directional payoff,
-        ``mean(sign(z_pred) * z_real)``.
-
-    mean_zpred_times_zreal
-        Mean product ``mean(z_pred * z_real)``. Unlike ``DP_BL``, this metric
-        also uses the magnitude of the predicted standardized signal.
-
-    corr_zpred_zreal
-        Pearson correlation between ``z_pred`` and ``z_real``. It is the same
-        underlying statistic as ``IC_z`` but is retained as an explicit alias.
-
-    R2_z
-        Coefficient of determination in z-space:
-
-            1 - sum((z_real-z_pred)^2) / sum((z_real-mean(z_real))^2)
-
-    decile_01_mean_abs_zreal ... decile_10_mean_abs_zreal
-        Mean ``abs(z_real)`` in ascending quantiles of ``abs(z_pred)``. These
-        columns form the requested monotonicity profile. If duplicate signal
-        strengths prevent ten unique cuts, some high-numbered columns remain
-        NaN.
-
-    decile_monotonicity_spearman
-        Spearman correlation between quantile number and mean ``abs(z_real)``.
-
-    decile_monotonicity_increase_fraction
-        Fraction of adjacent quantile means that are non-decreasing.
-
-    n_obs
-        Number of aligned observations used.
+    """Compute diagonal Walters/Idzorek view uncertainty Omega.
 
     Parameters
     ----------
-    predictions_df : DataFrame
-        Raw predicted returns indexed by realized return month. Columns must be
-        factor names. Select one half-life level before calling if the input has
-        MultiIndex columns.
-
-    ff6_df_rel : DataFrame
-        Raw realized factor or factor-spread returns.
-
-    half_life : None or float
-        EWMA half-life used for equilibrium statistics.
-
-    equilibrium_method : {'auto', 'expanding', 'ewma'}
-        Estimator used for ``Pi_t`` and ``sigma_t``.
-
-    equilibrium_min_periods : int
-        Minimum historical observations required for equilibrium estimates.
-
-    factors : sequence or None
-        Factors to evaluate. Defaults to the common prediction/return columns.
-
-    start, end : date-like or None
-        Inclusive bounds applied to prediction dates.
-
-    n_quantiles : int, default 10
-        Number of ascending ``abs(z_pred)`` quantiles.
-
-    drop_zero_signs : bool, default True
-        Exclude zero standardized signs from directional accuracy. ``DP_BL``
-        still uses all valid observations, with ``sign(0)=0``.
+    covariance : pandas.DataFrame
+        Asset covariance matrix Sigma_t.
+    p_matrix : pandas.DataFrame
+        View matrix P.
+    confidences : array-like or pandas.Series
+        One confidence c_k for every view.
+    tau : float
+        Black-Litterman prior scaling parameter.
+    confidence_floor, confidence_ceiling : float
+        Numerical clipping bounds preventing division by zero or exact zero
+        uncertainty.
 
     Returns
     -------
-    summary_df : DataFrame
-        One row per factor with the metrics documented above.
+    pandas.DataFrame
+        Diagonal K x K uncertainty matrix Omega.
+
+    Notes
+    -----
+    For view k, the implemented shortcut is::
+
+        alpha_k = (1 - c_k) / c_k
+        omega_k = tau * alpha_k * (P_k Sigma P_k')
+
+    Each view therefore has its own confidence and uncertainty.
+
+    Examples
+    --------
+    >>> Omega = idzorek_omega(Sigma_t, P, confidence_t, tau=0.05)
     """
-    pred = _month_end_index(predictions_df).astype(float)
-    real = _month_end_index(ff6_df_rel).astype(float)
-
-    if isinstance(pred.columns, pd.MultiIndex):
-        raise ValueError(
-            "predictions_df has MultiIndex columns. Select one half-life label "
-            "first, for example predictions_df[label]."
-        )
-
-    if start is not None:
-        start = pd.Timestamp(start).to_period("M").to_timestamp("M")
-        pred = pred.loc[pred.index >= start]
-    if end is not None:
-        end = pd.Timestamp(end).to_period("M").to_timestamp("M")
-        pred = pred.loc[pred.index <= end]
-
-    if factors is None:
-        factors = list(pred.columns.intersection(real.columns))
-    else:
-        factors = [f for f in factors if f in pred.columns and f in real.columns]
-
-    if not factors:
-        raise ValueError("No common factors were found between predictions_df and ff6_df_rel.")
-
-    n_quantiles = int(n_quantiles)
-    if n_quantiles < 2:
-        raise ValueError("n_quantiles must be at least 2.")
-
-    # Compute the full historical equilibrium series before restricting the
-    # evaluation period, preserving all information available before `start`.
-    pi_df, sigma_df = compute_equilibrium_stats(
-        real[factors],
-        half_life=half_life,
-        method=equilibrium_method,
-        min_periods=equilibrium_min_periods,
+    p = p_matrix.astype(float)
+    sigma = covariance.reindex(index=p.columns, columns=p.columns).astype(float)
+    c = _series(confidences, p.index, "confidences").clip(
+        confidence_floor, confidence_ceiling
     )
+    diagonal = []
+    for view in p.index:
+        row = p.loc[view].to_numpy().reshape(1, -1)
+        view_variance = float(row @ sigma.to_numpy() @ row.T)
+        alpha = (1 - c.loc[view]) / c.loc[view]
+        diagonal.append(tau * alpha * view_variance)
+    return pd.DataFrame(np.diag(diagonal), index=p.index, columns=p.index)
 
-    rows = []
-    q_width = max(2, len(str(n_quantiles)))
 
-    for factor in factors:
-        z_df = compute_prediction_z_scores(
-            predicted_returns=pred[factor].dropna(),
-            realized_returns=real[factor],
-            pi=pi_df[factor],
-            sigma=sigma_df[factor],
-        )
-        z_df = z_df.replace([np.inf, -np.inf], np.nan).dropna(
-            subset=["pred", "real", "z_pred", "z_real"]
-        )
+def compute_black_litterman_posterior(
+    covariance: pd.DataFrame,
+    prior_returns,
+    p_matrix: pd.DataFrame,
+    q_views,
+    confidences,
+    tau: float = 0.05,
+    omega: Optional[pd.DataFrame] = None,
+    use_pypfopt: bool = True,
+):
+    """Compute Black-Litterman posterior returns and covariance.
 
-        if z_df.empty:
-            row = {
-                "factor": factor,
-                "IC_z": np.nan,
-                "IC": np.nan,
-                "rank_IC": np.nan,
-                "bias": np.nan,
-                "rmse": np.nan,
-                "realized_std": np.nan,
-                "rmse_over_realized_std": np.nan,
-                "corr_pred_real": np.nan,
-                "DA_centered": np.nan,
-                "DP_BL": np.nan,
-                "mean_zpred_times_zreal": np.nan,
-                "corr_zpred_zreal": np.nan,
-                "R2_z": np.nan,
-            }
-            for q in range(1, n_quantiles + 1):
-                row[f"decile_{q:0{q_width}d}_mean_abs_zreal"] = np.nan
-            row["decile_monotonicity_spearman"] = np.nan
-            row["decile_monotonicity_increase_fraction"] = np.nan
-            row["n_obs"] = 0
-            rows.append(row)
-            continue
+    Parameters
+    ----------
+    covariance : pandas.DataFrame
+        Prior asset covariance Sigma_t.
+    prior_returns : array-like or pandas.Series
+        Prior equilibrium returns Pi_t in the optimization-asset basis.
+    p_matrix : pandas.DataFrame
+        K x N view matrix P.
+    q_views : array-like or pandas.Series
+        K view returns Q_t.
+    confidences : array-like or pandas.Series
+        K empirical confidences.
+    tau : float
+        Black-Litterman prior scaling parameter.
+    omega : pandas.DataFrame or None
+        Optional view uncertainty. If omitted, :func:`idzorek_omega` is used.
+    use_pypfopt : bool
+        Retained for backward compatibility. The posterior is always computed
+        directly with the documented Black-Litterman matrix equations.
 
-        raw_pred = z_df["pred"].astype(float)
-        raw_real = z_df["real"].astype(float)
-        z_pred = z_df["z_pred"].astype(float)
-        z_real = z_df["z_real"].astype(float)
+    Returns
+    -------
+    dict
+        ``posterior_returns``, ``posterior_covariance``, ``omega``,
+        ``diagnostics``, model object, and aligned inputs.
 
-        ic_z = _safe_corr(z_pred, z_real)
-        ic_raw = _safe_ic(raw_pred, raw_real)
-        rank_ic = raw_pred.corr(raw_real, method="spearman") if len(z_df) >= 2 else np.nan
-        bias = float((raw_pred - raw_real).mean())
-        rmse = float(np.sqrt(np.mean((raw_pred - raw_real) ** 2)))
-        realized_std = float(raw_real.std(ddof=1)) if len(raw_real) >= 2 else np.nan
-        rmse_over_realized_std = (
-            rmse / realized_std
-            if pd.notna(realized_std) and realized_std > 0
-            else np.nan
-        )
-        corr_raw = _safe_corr(raw_pred, raw_real)
+    Diagnostics
+    -----------
+    Includes condition numbers for Sigma, P Sigma P', and Omega, confidence
+    summaries, and the norm of the posterior shift away from Pi.
 
-        sign_mask = z_pred.notna() & z_real.notna()
-        if drop_zero_signs:
-            sign_mask &= (z_pred != 0) & (z_real != 0)
-        da = (
-            float((np.sign(z_pred[sign_mask]) == np.sign(z_real[sign_mask])).mean())
-            if sign_mask.any()
-            else np.nan
-        )
-        da_centered = da - 0.5 if pd.notna(da) else np.nan
+    Examples
+    --------
+    >>> posterior = compute_black_litterman_posterior(
+    ...     covariance=inputs["covariance"],
+    ...     prior_returns=inputs["prior_returns"],
+    ...     p_matrix=inputs["p_matrix"],
+    ...     q_views=inputs["q_views"],
+    ...     confidences=inputs["confidences"],
+    ...     omega=inputs["omega"],
+    ... )
+    """
+    assets = list(covariance.columns)
+    views = list(p_matrix.index)
+    sigma = covariance.reindex(index=assets, columns=assets).astype(float)
+    p = p_matrix.reindex(columns=assets).astype(float)
+    pi = _series(prior_returns, assets, "prior_returns")
+    q = _series(q_views, views, "q_views")
+    c = _series(confidences, views, "confidences")
+    omega = omega if omega is not None else idzorek_omega(sigma, p, c, tau)
+    omega = omega.reindex(index=views, columns=views).astype(float)
 
-        dp_bl = float((np.sign(z_pred) * z_real).mean())
-        mean_product = float((z_pred * z_real).mean())
-        corr_z = _safe_corr(z_pred, z_real)
+    if tau <= 0:
+        raise ValueError("tau must be strictly positive.")
+    if not np.isfinite(sigma.to_numpy()).all():
+        raise ValueError("covariance contains non-finite values.")
+    if not np.isfinite(omega.to_numpy()).all():
+        raise ValueError("omega contains non-finite values.")
 
-        ss_res = float(((z_real - z_pred) ** 2).sum())
-        ss_tot = float(((z_real - z_real.mean()) ** 2).sum())
-        r2_z = 1.0 - ss_res / ss_tot if ss_tot > 0 else np.nan
+    # Symmetrize small floating-point asymmetries before the update.
+    s = 0.5 * (sigma.to_numpy() + sigma.to_numpy().T)
+    pp = p.to_numpy()
+    o = 0.5 * (omega.to_numpy() + omega.to_numpy().T)
 
-        quantile_means = pd.Series(dtype=float)
-        q_data = pd.DataFrame({
-            "abs_z_pred": z_pred.abs(),
-            "abs_z_real": z_real.abs(),
-        }).dropna()
-        if not q_data.empty:
-            try:
-                q_data["quantile"] = pd.qcut(
-                    q_data["abs_z_pred"],
-                    q=n_quantiles,
-                    labels=False,
-                    duplicates="drop",
+    # Stable posterior-mean covariance and mean. Pseudoinverses preserve the
+    # intended result when covariance or view matrices are close to singular.
+    inv_tau_s = np.linalg.pinv(tau * s)
+    inv_o = np.linalg.pinv(o)
+    mean_cov = np.linalg.pinv(inv_tau_s + pp.T @ inv_o @ pp)
+    mean = mean_cov @ (inv_tau_s @ pi.to_numpy() + pp.T @ inv_o @ q.to_numpy())
+
+    post_ret = pd.Series(mean, index=assets, name="posterior_return")
+    post_cov_array = s + mean_cov
+    post_cov_array = 0.5 * (post_cov_array + post_cov_array.T)
+    post_cov = pd.DataFrame(post_cov_array, index=assets, columns=assets)
+
+    psp = p @ sigma @ p.T
+    diagnostics = {
+        "tau": tau,
+        "n_assets": len(assets),
+        "n_views": len(views),
+        "asset_cov_condition_number": float(np.linalg.cond(sigma)),
+        "view_cov_condition_number": float(np.linalg.cond(psp)),
+        "omega_condition_number": float(np.linalg.cond(omega)),
+        "min_confidence": float(c.min()),
+        "max_confidence": float(c.max()),
+        "mean_confidence": float(c.mean()),
+        "posterior_shift_norm": float(np.linalg.norm(post_ret - pi)),
+        "bl_engine": "matrix",
+    }
+    return {
+        "posterior_returns": post_ret,
+        "posterior_covariance": post_cov,
+        "omega": omega,
+        "diagnostics": diagnostics,
+        "model": None,
+        "prior_returns": pi,
+        "q_views": q,
+        "confidences": c,
+        "p_matrix": p,
+    }
+
+
+# -----------------------------------------------------------------------------
+# 7. Single-date BL input construction
+# -----------------------------------------------------------------------------
+
+def build_bl_view_inputs(
+    prediction_date,
+    asset_returns_df: pd.DataFrame,
+    calibration_bundle: Mapping[str, Any],
+    asset_names: Sequence[str],
+    view_names: Sequence[str],
+    p_matrix: pd.DataFrame,
+    prior_df: pd.DataFrame,
+    covariance_by_date: Mapping[pd.Timestamp, pd.DataFrame],
+    tau: float = 0.05,
+    q_mode: str = "raw",
+    fixed_confidence: Union[float, Mapping[str, float], pd.Series] = 0.5,
+):
+    """Build all Black-Litterman inputs for one prediction month.
+
+    Parameters
+    ----------
+    prediction_date : date-like
+        Realized return month t+1.
+    asset_returns_df : pandas.DataFrame
+        Optimization-asset return history.
+    calibration_bundle : mapping
+        Output from :func:`prepare_bl_calibration`.
+    asset_names, view_names : sequence of str
+        Optimization assets and selected views.
+    p_matrix : pandas.DataFrame
+        View matrix P.
+    prior_df : pandas.DataFrame
+        Progressive Pi_t indexed by information month.
+    covariance_by_date : mapping
+        Progressive Sigma_t indexed by information month.
+    tau : float
+        Black-Litterman prior scaling parameter.
+
+    q_mode : {'raw', 'raw_fixed_confidence', 'calibrated',
+              'calibrated_q_fixed_confidence'}
+        Controls how the view Q and view uncertainty Omega are constructed.
+
+        ``raw`` uses the raw RF forecast as Q and empirical walk-forward
+        gamma in Idzorek Omega.
+
+        ``raw_fixed_confidence`` uses the raw RF forecast as Q and a
+        user-specified fixed confidence in Idzorek Omega.
+
+        ``calibrated`` uses the confidence-calibrated (shrunk) Q and also
+        uses empirical gamma in Idzorek Omega. This is the double-shrinkage
+        specification.
+
+        ``calibrated_q_fixed_confidence`` uses the confidence-calibrated
+        (shrunk) Q but uses a user-specified fixed confidence in Idzorek
+        Omega. This separates Q calibration from Omega confidence.
+
+    fixed_confidence : float, mapping, or pandas.Series
+        Confidence used when ``q_mode='raw_fixed_confidence'`` or
+        ``q_mode='calibrated_q_fixed_confidence'``.
+
+        A scalar applies to every view; a mapping or Series may specify
+        view-specific values.
+
+        Values must lie in (0, 1]. The Idzorek helper clips exact unit
+        confidence slightly below one for numerical stability.
+
+        ``fixed_confidence=0.5`` reproduces the original diagonal
+        He-Litterman uncertainty scale under the Walters/Idzorek shortcut.
+
+        ``fixed_confidence=1.0`` represents effectively unit confidence,
+        producing an Omega close to zero.
+
+    Returns
+    -------
+    dict
+        Prediction date, information date, Pi_t, Sigma_t, P, Q_t, confidence,
+        Omega_t, and a per-view diagnostics table.
+
+    Timing
+    ------
+    A forecast indexed at t+1 is combined with Pi_t and Sigma_t, preserving
+    the forward information convention.
+
+    Examples
+    --------
+    >>> inputs = build_bl_view_inputs(
+    ...     "2020-01-31", ff6_df_rel[asset_names], calibration,
+    ...     asset_names, view_names, P, prior_df, covariance_by_date
+    ... )
+    """
+    pred_date = pd.Timestamp(prediction_date).to_period("M").to_timestamp("M")
+    info_date = (pred_date - pd.offsets.MonthEnd(1)).to_period("M").to_timestamp("M")
+    pi_t = prior_df.loc[info_date, list(asset_names)].astype(float)
+    sigma_t = covariance_by_date[info_date].reindex(index=asset_names, columns=asset_names)
+    raw = _month_end(calibration_bundle["raw_predictions"])
+
+    if q_mode == "raw":
+        gamma = _month_end(calibration_bundle["gamma"])
+        q_t = raw.loc[pred_date, list(view_names)].astype(float)
+        c_t = gamma.loc[pred_date, list(view_names)].astype(float)
+
+    elif q_mode == "raw_fixed_confidence":
+        q_t = raw.loc[pred_date, list(view_names)].astype(float)
+        if np.isscalar(fixed_confidence):
+            c_t = pd.Series(float(fixed_confidence), index=view_names, dtype=float)
+        else:
+            c_t = pd.Series(fixed_confidence, dtype=float).reindex(view_names)
+            if c_t.isna().any():
+                missing = list(c_t.index[c_t.isna()])
+                raise ValueError(
+                    "fixed_confidence is missing values for views: " + str(missing)
                 )
-                q_data = q_data.dropna(subset=["quantile"])
-                q_data["quantile"] = q_data["quantile"].astype(int) + 1
-                quantile_means = (
-                    q_data.groupby("quantile")["abs_z_real"].mean().sort_index()
-                )
-            except ValueError:
-                quantile_means = pd.Series(dtype=float)
+        if ((c_t <= 0) | (c_t > 1)).any():
+            raise ValueError("fixed_confidence values must lie in (0, 1].")
 
-        row = {
-            "factor": factor,
-            "IC_z": ic_z,
-            "IC": ic_raw,
-            "rank_IC": rank_ic,
-            "bias": bias,
-            "rmse": rmse,
-            "realized_std": realized_std,
-            "rmse_over_realized_std": rmse_over_realized_std,
-            "corr_pred_real": corr_raw,
-            "DA_centered": da_centered,
-            "DP_BL": dp_bl,
-            "mean_zpred_times_zreal": mean_product,
-            "corr_zpred_zreal": corr_z,
-            "R2_z": r2_z,
-        }
+    elif q_mode == "calibrated":
+        calibrated = _month_end(calibration_bundle["calibrated_views"])
+        gamma = _month_end(calibration_bundle["gamma"])
+        q_t = calibrated.loc[pred_date, list(view_names)].astype(float)
+        c_t = gamma.loc[pred_date, list(view_names)].astype(float)
 
-        for q in range(1, n_quantiles + 1):
-            row[f"decile_{q:0{q_width}d}_mean_abs_zreal"] = float(
-                quantile_means.get(q, np.nan)
-            )
-
-        valid_q = quantile_means.dropna()
-        if len(valid_q) >= 2:
-            q_number = pd.Series(np.arange(1, len(valid_q) + 1), dtype=float)
-            q_mean = pd.Series(valid_q.to_numpy(dtype=float))
-            row["decile_monotonicity_spearman"] = q_number.corr(
-                q_mean, method="spearman"
-            )
-            row["decile_monotonicity_increase_fraction"] = float(
-                np.mean(np.diff(q_mean.to_numpy()) >= 0)
+    elif q_mode == "calibrated_q_fixed_confidence":
+        calibrated = _month_end(calibration_bundle["calibrated_views"])
+        q_t = calibrated.loc[pred_date, list(view_names)].astype(float)
+    
+        if np.isscalar(fixed_confidence):
+            c_t = pd.Series(
+                float(fixed_confidence),
+                index=view_names,
+                dtype=float,
             )
         else:
-            row["decile_monotonicity_spearman"] = np.nan
-            row["decile_monotonicity_increase_fraction"] = np.nan
+            c_t = (
+                pd.Series(fixed_confidence, dtype=float)
+                .reindex(view_names)
+            )
+    
+            if c_t.isna().any():
+                missing = list(c_t.index[c_t.isna()])
+                raise ValueError(
+                    "fixed_confidence is missing values for views: "
+                    + str(missing)
+                )
+    
+        if ((c_t <= 0) | (c_t > 1)).any():
+            raise ValueError(
+                "fixed_confidence values must lie in (0, 1]."
+            )
 
-        row["n_obs"] = int(len(z_df))
-        rows.append(row)
+    else:
+        raise ValueError(
+            "q_mode must be 'raw', 'raw_fixed_confidence', 'calibrated', "
+            "or 'calibrated_q_fixed_confidence'."
+        )
 
-    return pd.DataFrame(rows).set_index("factor").sort_index()
+    omega_t = idzorek_omega(sigma_t, p_matrix, c_t, tau)
+    view_prior = p_matrix @ pi_t
+    view_diag = pd.DataFrame({
+        "view_prior": view_prior,
+        "Q": q_t,
+        "view_shift": q_t - view_prior,
+        "confidence": c_t,
+        "omega": np.diag(omega_t),
+    })
+    return {
+        "prediction_date": pred_date,
+        "info_date": info_date,
+        "prior_returns": pi_t,
+        "covariance": sigma_t,
+        "p_matrix": p_matrix,
+        "q_views": q_t,
+        "confidences": c_t,
+        "omega": omega_t,
+        "view_diagnostics": view_diag,
+    }
 
 
-def pooled_rmse_raw(
-    predictions_df,
-    ff6_df,
-    start=None,
-    end=None,
+# -----------------------------------------------------------------------------
+# 8. Constrained optimization
+# -----------------------------------------------------------------------------
+
+def optimize_bl_posterior(
+    posterior_returns: pd.Series,
+    posterior_covariance: pd.DataFrame,
+    objective: str = "max_quadratic_utility",
+    risk_aversion: float = 3.0,
+    risk_free_rate: float = 0.0,
+    weight_bounds: Tuple[float, float] = (-1.0, 1.0),
+    net_exposure: Optional[float] = 1.0,
+    gross_exposure_limit: Optional[float] = None,
+    market_neutral: bool = False,
+    additional_constraints: Optional[Sequence[Callable]] = None,
 ):
-    """
-    Compute pooled RMSE and RMSE/std(realized returns)
-    for each factor.
+    """Optimize a Black-Litterman posterior with CVXPY constraints.
 
     Parameters
     ----------
-    predictions_df : DataFrame
-        Predicted raw returns.
-    ff6_df : DataFrame
-        Realized factor returns.
-    start, end : str or None
-        Optional evaluation period.
+    posterior_returns : pandas.Series
+        BL posterior expected returns.
+    posterior_covariance : pandas.DataFrame
+        BL posterior covariance matrix.
+    objective : {'max_quadratic_utility', 'max_sharpe', 'min_volatility'}
+        Portfolio objective.
+    risk_aversion : float
+        Quadratic-utility risk-aversion coefficient.
+    risk_free_rate : float
+        Period-matched risk-free rate used by max Sharpe and diagnostics.
+    weight_bounds : tuple[float, float]
+        Lower and upper bounds for every asset weight.
+    net_exposure : float or None
+        Constraint on sum(w). None leaves net exposure unconstrained.
+    gross_exposure_limit : float or None
+        Optional L1 leverage constraint sum(abs(w)) <= limit.
+    market_neutral : bool
+        When True, imposes zero net exposure. It must not conflict with an
+        explicitly nonzero ``net_exposure``.
+    additional_constraints : sequence of callables or None
+        Additional CVXPY constraints. Each callable receives the weight
+        variable and returns one constraint or a sequence of constraints.
 
     Returns
     -------
-    DataFrame
-        Index = factor
-        Columns:
-            rmse
-            realized_std
-            rmse_over_std
-            n_obs
-    """
+    dict
+        Optimized weights, expected performance, and CVXPY problem object.
 
-    pred = predictions_df.copy()
-    real = ff6_df[pred.columns].copy()
+    Examples
+    --------
+    >>> optimization = optimize_bl_posterior(
+    ...     posterior["posterior_returns"],
+    ...     posterior["posterior_covariance"],
+    ...     objective="max_quadratic_utility",
+    ...     risk_aversion=3.0,
+    ...     weight_bounds=(-1, 1),
+    ...     net_exposure=1.0,
+    ... )
+    """
+    import cvxpy as cp
+
+    mu = posterior_returns.astype(float).copy()
+    cov_df = posterior_covariance.reindex(index=mu.index, columns=mu.index).astype(float)
+    cov = cov_df.to_numpy()
+    cov = 0.5 * (cov + cov.T)
+
+    if not np.isfinite(mu.to_numpy()).all() or not np.isfinite(cov).all():
+        raise ValueError("Posterior returns and covariance must be finite.")
+    if risk_aversion <= 0 and objective.lower() == "max_quadratic_utility":
+        raise ValueError("risk_aversion must be strictly positive.")
+
+    # Numerical PSD repair: only shift eigenvalues that are slightly negative.
+    min_eig = float(np.linalg.eigvalsh(cov).min())
+    if min_eig < 0:
+        cov = cov + (-min_eig + 1e-10) * np.eye(len(mu))
+
+    lower, upper = map(float, weight_bounds)
+    if lower > upper:
+        raise ValueError("weight_bounds lower bound exceeds upper bound.")
+    if market_neutral and net_exposure not in (None, 0, 0.0):
+        raise ValueError("market_neutral=True conflicts with nonzero net_exposure.")
+    net_target = 0.0 if market_neutral else net_exposure
+
+    w = cp.Variable(len(mu), name="weights")
+    constraints = [w >= lower, w <= upper]
+    if net_target is not None:
+        constraints.append(cp.sum(w) == float(net_target))
+    if gross_exposure_limit is not None:
+        if gross_exposure_limit < 0:
+            raise ValueError("gross_exposure_limit must be nonnegative.")
+        constraints.append(cp.norm1(w) <= float(gross_exposure_limit))
+
+    for constraint_fn in additional_constraints or []:
+        produced = constraint_fn(w)
+        if isinstance(produced, (list, tuple)):
+            constraints.extend(produced)
+        else:
+            constraints.append(produced)
+
+    key = objective.lower()
+    solver_attempts = [cp.CLARABEL, cp.SCS]
+
+    if key == "max_quadratic_utility":
+        expression = mu.to_numpy() @ w - 0.5 * float(risk_aversion) * cp.quad_form(w, cp.psd_wrap(cov))
+        problem = cp.Problem(cp.Maximize(expression), constraints)
+        _solve_cvxpy_problem(problem, solver_attempts)
+
+    elif key == "min_volatility":
+        problem = cp.Problem(cp.Minimize(cp.quad_form(w, cp.psd_wrap(cov))), constraints)
+        _solve_cvxpy_problem(problem, solver_attempts)
+
+    elif key == "max_sharpe":
+        # Sharpe maximization is quasiconvex. We solve it by bisection over a
+        # target Sharpe ratio while preserving the original portfolio constraints.
+        excess = mu.to_numpy() - float(risk_free_rate)
+        eigvals, eigvecs = np.linalg.eigh(cov)
+        sqrt_cov = eigvecs @ np.diag(np.sqrt(np.clip(eigvals, 0, None))) @ eigvecs.T
+        sharpe_parameter = cp.Parameter(nonneg=True, value=0.0)
+        sharpe_constraints = list(constraints) + [
+            excess @ w >= sharpe_parameter * cp.norm(sqrt_cov @ w, 2)
+        ]
+        feasibility_problem = cp.Problem(cp.Minimize(0), sharpe_constraints)
+
+        low, high = 0.0, 1.0
+        best_weights = None
+        # Expand an upper bound until infeasible, with a conservative cap.
+        for _ in range(20):
+            sharpe_parameter.value = high
+            _solve_cvxpy_problem(feasibility_problem, solver_attempts, allow_infeasible=True)
+            if feasibility_problem.status in (cp.OPTIMAL, cp.OPTIMAL_INACCURATE):
+                low = high
+                best_weights = None if w.value is None else np.asarray(w.value).reshape(-1).copy()
+                high *= 2.0
+                if high > 1e4:
+                    break
+            else:
+                break
+        for _ in range(50):
+            mid = 0.5 * (low + high)
+            sharpe_parameter.value = mid
+            _solve_cvxpy_problem(feasibility_problem, solver_attempts, allow_infeasible=True)
+            if feasibility_problem.status in (cp.OPTIMAL, cp.OPTIMAL_INACCURATE):
+                low = mid
+                best_weights = None if w.value is None else np.asarray(w.value).reshape(-1).copy()
+            else:
+                high = mid
+        if best_weights is None:
+            raise RuntimeError("CVXPY could not find a feasible max-Sharpe portfolio.")
+        w.value = best_weights
+        problem = feasibility_problem
+    else:
+        raise ValueError("Unknown optimizer objective.")
+
+    if w.value is None:
+        raise RuntimeError(f"CVXPY returned no weights; status={problem.status}.")
+
+    weights_array = np.asarray(w.value, dtype=float).reshape(-1)
+    weights_array[np.abs(weights_array) < 1e-10] = 0.0
+    weights = pd.Series(weights_array, index=mu.index, dtype=float)
+
+    expected_return = float(weights @ mu)
+    variance = float(weights.to_numpy() @ cov @ weights.to_numpy())
+    volatility = float(np.sqrt(max(variance, 0.0)))
+    sharpe = ((expected_return - risk_free_rate) / volatility) if volatility > 0 else np.nan
+
+    return {
+        "weights": weights,
+        "performance": {
+            "expected_return": expected_return,
+            "volatility": volatility,
+            "sharpe": float(sharpe) if np.isfinite(sharpe) else np.nan,
+        },
+        "optimizer": problem,
+    }
+
+
+def _solve_cvxpy_problem(problem, solver_attempts, allow_infeasible=False):
+    """Solve a CVXPY problem using available solvers with safe fallbacks."""
+    import cvxpy as cp
+
+    errors = []
+    installed = set(cp.installed_solvers())
+    for solver in solver_attempts:
+        solver_name = str(solver)
+        if solver_name not in installed:
+            continue
+        try:
+            kwargs = {"solver": solver, "verbose": False}
+            if solver_name == "SCS":
+                kwargs.update({"eps": 1e-7, "max_iters": 100000})
+            problem.solve(**kwargs)
+            if problem.status in (cp.OPTIMAL, cp.OPTIMAL_INACCURATE):
+                return
+            if allow_infeasible and problem.status in (cp.INFEASIBLE, cp.INFEASIBLE_INACCURATE):
+                return
+            errors.append(f"{solver_name}: status={problem.status}")
+        except Exception as exc:
+            errors.append(f"{solver_name}: {exc}")
+
+    if allow_infeasible and problem.status in (cp.INFEASIBLE, cp.INFEASIBLE_INACCURATE):
+        return
+    raise RuntimeError("CVXPY optimization failed. " + "; ".join(errors))
+
+
+# -----------------------------------------------------------------------------
+# 9. Monthly BL backtest
+# -----------------------------------------------------------------------------
+
+def run_bl_portfolio_backtest(
+    asset_returns_df: pd.DataFrame,
+    calibration_bundle: Mapping[str, Any],
+    asset_names: Sequence[str],
+    view_names: Sequence[str],
+    half_life: Optional[float],
+    rf_api: Optional[RegimesRFApi] = None,
+    rf_module_name: Optional[str] = None,
+    view_definitions: Optional[Mapping[str, Mapping[str, float]]] = None,
+    equilibrium_method: str = "auto",
+    equilibrium_min_periods: int = 12,
+    covariance_method: str = "auto",
+    covariance_min_periods: int = 60,
+    tau: float = 0.05,
+    q_mode: str = "raw",
+    fixed_confidence: Union[float, Mapping[str, float], pd.Series] = 0.5,
+    optimizer_objective: str = "max_quadratic_utility",
+    risk_aversion: float = 3.0,
+    risk_free_rate: float = 0.0,
+    weight_bounds: Tuple[float, float] = (-1.0, 1.0),
+    net_exposure: Optional[float] = 1.0,
+    gross_exposure_limit: Optional[float] = None,
+    market_neutral: bool = False,
+    additional_constraints: Optional[Sequence[Callable]] = None,
+    start=None,
+    end=None,
+    use_pypfopt_bl: bool = True,
+    verbose: bool = True,
+):
+    """Run the complete monthly BL inference and portfolio backtest.
+
+    Parameters
+    ----------
+    asset_returns_df : pandas.DataFrame
+        Realized returns for the original optimization assets.
+    calibration_bundle : mapping
+        Output from :func:`prepare_bl_calibration`.
+    asset_names : sequence of str
+        Original FF asset basis.
+    view_names : sequence of str
+        Absolute and relative views.
+    half_life : float or None
+        Half-life used consistently for priors and covariance.
+    rf_api, rf_module_name : optional
+        Existing REGIMES RF interface or import name.
+    view_definitions : mapping or None
+        Optional explicit complex-view coefficients.
+    equilibrium_method, equilibrium_min_periods : optional
+        Progressive prior controls.
+    covariance_method, covariance_min_periods : optional
+        Progressive covariance controls.
+    tau : float
+        Black-Litterman prior scaling parameter.
+    q_mode : str
+        Raw-Q baseline, raw-Q fixed-confidence benchmark, or one of the
+        calibrated-Q alternatives.
+
+    fixed_confidence : float, mapping, or pandas.Series
+        Used for ``q_mode='raw_fixed_confidence'`` and
+        ``q_mode='calibrated_q_fixed_confidence'``.
+    
+        ``fixed_confidence=0.5`` corresponds to the diagonal
+        He-Litterman Omega scale. ``fixed_confidence=1.0`` represents
+        effectively unit view confidence; the Idzorek helper clips it
+        slightly below one for numerical stability.
+    optimizer_objective : str
+        Objective passed to :func:`optimize_bl_posterior`.
+    risk_aversion, risk_free_rate : float
+        Optimization controls.
+    weight_bounds : tuple
+        Per-asset bounds.
+    net_exposure : float or None
+        Sum-of-weights constraint.
+    gross_exposure_limit : float or None
+        Optional leverage constraint.
+    market_neutral : bool
+        Market-neutral optimizer flag.
+    additional_constraints : sequence or None
+        Extra cvxpy constraints.
+    start, end : date-like or None
+        Backtest period.
+    use_pypfopt_bl : bool
+        Retained for compatibility; BL inference uses the matrix implementation.
+    verbose : bool
+        Print annual progress and skipped-date diagnostics.
+
+    Returns
+    -------
+    dict
+        Weights, BL portfolio returns, equal-weight benchmark returns,
+        posterior returns, posterior covariance and Omega by date, per-view
+        diagnostics, run diagnostics, P, priors, and covariance history.
+
+    Timing convention
+    -----------------
+    For realized month t+1, the function uses the RF prediction indexed at
+    t+1 and prior/covariance information available through t. The optimized
+    weights are applied to realized asset returns at t+1.
+
+    Examples
+    --------
+    >>> bl_results = run_bl_portfolio_backtest(
+    ...     asset_returns_df=ff6_df_rel[asset_names],
+    ...     calibration_bundle=calibration,
+    ...     asset_names=asset_names,
+    ...     view_names=view_names,
+    ...     half_life=None,
+    ...     rf_api=rf_api,
+    ...     q_mode="raw",
+    ...     start="2000-02-28",
+    ...     end="2025-12-31",
+    ... )
+    """
+    rf_api = rf_api or load_regimes_rf_functions(rf_module_name)
+    assets = _month_end(asset_returns_df[list(asset_names)]).astype(float)
+    p = build_view_matrix(asset_names, view_names, view_definitions)
+    prior_df, prior_sigma = compute_asset_prior_series(
+        assets, half_life, rf_api, equilibrium_method, equilibrium_min_periods
+    )
+    cov_by_date = compute_progressive_covariance(
+        assets, half_life, covariance_method, covariance_min_periods
+    )
+
+    raw_predictions = _month_end(calibration_bundle["raw_predictions"])
+    dates = pd.DatetimeIndex(raw_predictions.index)
+
+    # Empirically calibrated modes require nonmissing walk-forward gamma and,
+    # where applicable, nonmissing calibrated Q. The fixed-confidence mode is
+    # intentionally independent of gamma and therefore retains early RF months.
+    if q_mode == "raw":
+        valid_gamma_dates = (
+            _month_end(calibration_bundle["gamma"])
+            .reindex(columns=view_names)
+            .dropna(how="any")
+            .index
+        )
+        dates = dates.intersection(valid_gamma_dates)
+    elif q_mode in ("calibrated", "calibrated_q_fixed_confidence"):
+        valid_calibrated_dates = (
+            _month_end(calibration_bundle["calibrated_views"])
+            .reindex(columns=view_names)
+            .dropna(how="any")
+            .index
+        )
+        dates = dates.intersection(valid_calibrated_dates)
+        if q_mode == "calibrated":
+            valid_gamma_dates = (
+                _month_end(calibration_bundle["gamma"])
+                .reindex(columns=view_names)
+                .dropna(how="any")
+                .index
+            )
+            dates = dates.intersection(valid_gamma_dates)
+    elif q_mode != "raw_fixed_confidence":
+        raise ValueError(
+            "q_mode must be 'raw', 'raw_fixed_confidence', 'calibrated', "
+            "or 'calibrated_q_fixed_confidence'."
+        )
 
     if start is not None:
-        pred = pred.loc[start:]
-        real = real.loc[start:]
+        start_ts = pd.Timestamp(start).to_period("M").to_timestamp("M")
+        dates = dates[dates >= start_ts]
+    if end is not None:
+        end_ts = pd.Timestamp(end).to_period("M").to_timestamp("M")
+        dates = dates[dates <= end_ts]
+
+    weights_rows, post_rows, diag_rows = [], [], []
+    realized_portfolio = {}
+    omega_by_date, post_cov_by_date, view_diag_by_date = {}, {}, {}
+
+    for i, date in enumerate(dates, 1):
+        try:
+            inputs = build_bl_view_inputs(
+                date, assets, calibration_bundle, asset_names, view_names,
+                p, prior_df, cov_by_date, tau, q_mode, fixed_confidence
+            )
+            posterior = compute_black_litterman_posterior(
+                inputs["covariance"], inputs["prior_returns"], p,
+                inputs["q_views"], inputs["confidences"], tau,
+                inputs["omega"], use_pypfopt_bl
+            )
+            opt = optimize_bl_posterior(
+                posterior["posterior_returns"], posterior["posterior_covariance"],
+                optimizer_objective, risk_aversion, risk_free_rate,
+                weight_bounds, net_exposure, gross_exposure_limit,
+                market_neutral, additional_constraints
+            )
+            if date not in assets.index or assets.loc[date].isna().any():
+                continue
+            w = opt["weights"]
+            realized = float(w @ assets.loc[date, list(asset_names)])
+            weights_rows.append(pd.Series(w, name=date))
+            post_rows.append(pd.Series(posterior["posterior_returns"], name=date))
+            realized_portfolio[date] = realized
+            omega_by_date[date] = posterior["omega"]
+            post_cov_by_date[date] = posterior["posterior_covariance"]
+            view_diag_by_date[date] = inputs["view_diagnostics"]
+            diag_rows.append({
+                "prediction_date": date,
+                "info_date": inputs["info_date"],
+                **posterior["diagnostics"],
+                **{f"optimizer_{k}": v for k, v in opt["performance"].items()},
+                "realized_portfolio_return": realized,
+                "net_exposure": float(w.sum()),
+                "gross_exposure": float(w.abs().sum()),
+                "max_abs_weight": float(w.abs().max()),
+                "status": "ok",
+            })
+            if verbose and (i == 1 or i % 12 == 0 or i == len(dates)):
+                print(f"BL portfolio: {i}/{len(dates)} months ({100*i/len(dates):.1f}%)")
+        except Exception as exc:
+            diag_rows.append({"prediction_date": date, "status": "failed", "error": str(exc)})
+            if verbose:
+                print(f"Skipped {date.date()}: {exc}")
+
+    weights_df = pd.DataFrame(weights_rows).sort_index()
+    portfolio_returns = pd.Series(realized_portfolio, name="BL").sort_index()
+    posterior_returns = pd.DataFrame(post_rows).sort_index()
+    diagnostics = pd.DataFrame(diag_rows).set_index("prediction_date").sort_index()
+
+    equal_weights = pd.Series(1 / len(asset_names), index=asset_names)
+    equal_weight_returns = assets.reindex(portfolio_returns.index) @ equal_weights
+    equal_weight_returns.name = "Equal Weight"
+
+    return {
+        "weights": weights_df,
+        "portfolio_returns": portfolio_returns,
+        "equal_weight_returns": equal_weight_returns,
+        "posterior_returns": posterior_returns,
+        "posterior_covariance_by_date": post_cov_by_date,
+        "omega_by_date": omega_by_date,
+        "view_diagnostics_by_date": view_diag_by_date,
+        "diagnostics": diagnostics,
+        "p_matrix": p,
+        "asset_prior": prior_df,
+        "asset_prior_sigma": prior_sigma,
+        "covariance_by_date": cov_by_date,
+        "q_mode": q_mode,
+    }
+
+
+
+def run_equilibrium_portfolio_backtest(
+    asset_returns_df,
+    asset_names,
+    half_life,
+    rf_api,
+    equilibrium_method="auto",
+    equilibrium_min_periods=12,
+    covariance_method="auto",
+    covariance_min_periods=60,
+    optimizer_objective="max_quadratic_utility",
+    risk_aversion=3.0,
+    risk_free_rate=0.0,
+    weight_bounds=(-1.0, 1.0),
+    net_exposure=1.0,
+    gross_exposure_limit=None,
+    market_neutral=False,
+    additional_constraints=None,
+    start=None,
+    end=None,
+    verbose=True,
+):
+    """
+    Walk-forward portfolio optimization using only equilibrium expected returns.
+
+    This is the no-view benchmark for the Black-Litterman portfolio.
+
+    For realized month t+1:
+        expected returns = Pi_t
+        covariance       = Sigma_t
+        weights          = optimizer(Pi_t, Sigma_t)
+        realized return  = w_t' r_{t+1}
+
+    Parameters
+    ----------
+    asset_returns_df : pandas.DataFrame
+        Monthly returns of the original optimization assets.
+    asset_names : sequence of str
+        Assets included in the optimization.
+    half_life : float or None
+        Half-life used for equilibrium means and covariance.
+    rf_api : RegimesRFApi
+        Existing RF API containing compute_equilibrium_stats.
+    equilibrium_method : str
+        "auto", "expanding", or "ewma".
+    equilibrium_min_periods : int
+        Minimum observations for equilibrium means.
+    covariance_method : str
+        "auto", "expanding", or "ewma".
+    covariance_min_periods : int
+        Minimum observations for covariance estimation.
+    optimizer_objective : str
+        Objective passed to optimize_bl_posterior.
+    risk_aversion : float
+        Quadratic-utility risk aversion.
+    risk_free_rate : float
+        Period-matched risk-free rate.
+    weight_bounds : tuple
+        Lower and upper bounds for each asset.
+    net_exposure : float or None
+        Required sum of weights.
+    gross_exposure_limit : float or None
+        Optional gross-exposure constraint.
+    market_neutral : bool
+        Whether the portfolio is market neutral.
+    additional_constraints : sequence or None
+        Additional CVXPY constraints.
+    start, end : date-like or None
+        Realized return dates included in the backtest.
+    verbose : bool
+        Print progress.
+
+    Returns
+    -------
+    dict
+        weights
+        portfolio_returns
+        equilibrium_returns
+        covariance_by_date
+        diagnostics
+    """
+    assets = _month_end(
+        asset_returns_df.loc[:, list(asset_names)]
+    ).astype(float)
+
+    # Pi_t: equilibrium expected returns available at information date t.
+    prior_df, prior_sigma_df = compute_asset_prior_series(
+        asset_returns_df=assets,
+        half_life=half_life,
+        rf_api=rf_api,
+        equilibrium_method=equilibrium_method,
+        equilibrium_min_periods=equilibrium_min_periods,
+    )
+
+    # Sigma_t: covariance available at information date t.
+    covariance_by_date = compute_progressive_covariance(
+        returns_df=assets,
+        half_life=half_life,
+        method=covariance_method,
+        min_periods=covariance_min_periods,
+    )
+
+    # Candidate dates are realized return months t+1.
+    dates = assets.index.copy()
+
+    if start is not None:
+        start_date = pd.Timestamp(start).to_period("M").to_timestamp("M")
+        dates = dates[dates >= start_date]
 
     if end is not None:
-        pred = pred.loc[:end]
-        real = real.loc[:end]
+        end_date = pd.Timestamp(end).to_period("M").to_timestamp("M")
+        dates = dates[dates <= end_date]
 
-    rows = []
+    weights_rows = []
+    realized_returns = {}
+    diagnostics_rows = []
 
-    for factor in pred.columns:
+    for i, prediction_date in enumerate(dates, start=1):
 
-        df = pd.concat(
-            [pred[factor], real[factor]],
-            axis=1,
-            keys=["pred", "real"],
-        ).dropna()
+        # prediction_date is the realized return month t+1.
+        # info_date is the preceding month t.
+        info_date = (
+            prediction_date - pd.offsets.MonthEnd(1)
+        ).to_period("M").to_timestamp("M")
 
-        rmse = np.sqrt(
-            np.mean((df["pred"] - df["real"]) ** 2)
-        )
+        try:
+            if info_date not in prior_df.index:
+                raise KeyError(
+                    f"No equilibrium return estimate for {info_date.date()}."
+                )
 
-        realized_std = df["real"].std(ddof=1)
+            if info_date not in covariance_by_date:
+                raise KeyError(
+                    f"No covariance estimate for {info_date.date()}."
+                )
 
-        rows.append(
-            {
-                "factor": factor,
-                "rmse": rmse,
-                "realized_std": realized_std,
-                "rmse_over_std": rmse / realized_std,
-                "n_obs": len(df),
-            }
-        )
+            if prediction_date not in assets.index:
+                raise KeyError(
+                    f"No realized asset returns for "
+                    f"{prediction_date.date()}."
+                )
 
-    return (
-        pd.DataFrame(rows)
-        .set_index("factor")
+            realized_asset_returns = assets.loc[
+                prediction_date, list(asset_names)
+            ]
+
+            if realized_asset_returns.isna().any():
+                missing = realized_asset_returns.index[
+                    realized_asset_returns.isna()
+                ].tolist()
+                raise ValueError(
+                    f"Missing realized returns for {missing}."
+                )
+
+            equilibrium_returns_t = prior_df.loc[
+                info_date, list(asset_names)
+            ].astype(float)
+
+            if equilibrium_returns_t.isna().any():
+                missing = equilibrium_returns_t.index[
+                    equilibrium_returns_t.isna()
+                ].tolist()
+                raise ValueError(
+                    f"Missing equilibrium returns for {missing}."
+                )
+
+            covariance_t = covariance_by_date[
+                info_date
+            ].reindex(
+                index=asset_names,
+                columns=asset_names,
+            ).astype(float)
+
+            optimization = optimize_bl_posterior(
+                posterior_returns=equilibrium_returns_t,
+                posterior_covariance=covariance_t,
+                objective=optimizer_objective,
+                risk_aversion=risk_aversion,
+                risk_free_rate=risk_free_rate,
+                weight_bounds=weight_bounds,
+                net_exposure=net_exposure,
+                gross_exposure_limit=gross_exposure_limit,
+                market_neutral=market_neutral,
+                additional_constraints=additional_constraints,
+            )
+
+            weights_t = optimization["weights"].reindex(
+                asset_names
+            ).astype(float)
+
+            realized_portfolio_return = float(
+                weights_t @ realized_asset_returns
+            )
+
+            weights_rows.append(
+                pd.Series(weights_t, name=prediction_date)
+            )
+
+            realized_returns[prediction_date] = (
+                realized_portfolio_return
+            )
+
+            diagnostics_rows.append({
+                "prediction_date": prediction_date,
+                "info_date": info_date,
+                "status": "ok",
+                "realized_portfolio_return": (
+                    realized_portfolio_return
+                ),
+                "net_exposure": float(weights_t.sum()),
+                "gross_exposure": float(weights_t.abs().sum()),
+                "max_abs_weight": float(weights_t.abs().max()),
+                "optimizer_expected_return": optimization[
+                    "performance"
+                ]["expected_return"],
+                "optimizer_volatility": optimization[
+                    "performance"
+                ]["volatility"],
+                "optimizer_sharpe": optimization[
+                    "performance"
+                ]["sharpe"],
+            })
+
+            if verbose and (
+                i == 1
+                or i % 12 == 0
+                or i == len(dates)
+            ):
+                print(
+                    f"Equilibrium portfolio: "
+                    f"{i}/{len(dates)} months "
+                    f"({100 * i / len(dates):.1f}%)"
+                )
+
+        except Exception as exc:
+            diagnostics_rows.append({
+                "prediction_date": prediction_date,
+                "info_date": info_date,
+                "status": "failed",
+                "error": str(exc),
+            })
+
+            if verbose:
+                print(
+                    f"Skipped {prediction_date.date()}: {exc}"
+                )
+
+    weights_df = pd.DataFrame(weights_rows).sort_index()
+
+    portfolio_returns = pd.Series(
+        realized_returns,
+        name="Equilibrium Only",
+        dtype=float,
+    ).sort_index()
+
+    diagnostics_df = (
+        pd.DataFrame(diagnostics_rows)
+        .set_index("prediction_date")
         .sort_index()
     )
 
+    return {
+        "weights": weights_df,
+        "portfolio_returns": portfolio_returns,
+        "equilibrium_returns": prior_df,
+        "equilibrium_sigma": prior_sigma_df,
+        "covariance_by_date": covariance_by_date,
+        "diagnostics": diagnostics_df,
+    }
 
-def compare_raw_vs_calibrated_metrics(
-    raw_metrics_df,
-    calibrated_metrics_df,
-):
-    """
-    Compare selected pooled forecast metrics before and after view calibration.
+
+    
+
+# -----------------------------------------------------------------------------
+# 9A. Monthly BL view-analysis table
+# -----------------------------------------------------------------------------
+
+def build_bl_view_analysis_table(
+    calibration: Mapping[str, Any],
+    bl_results: Mapping[str, Any],
+    view_names: Optional[Sequence[str]] = None,
+    start=None,
+    end=None,
+) -> pd.DataFrame:
+    r"""Organize existing REGIMES RF/calibration and BL outputs by month/view.
+
+    The function does not refit the Random Forest, recalibrate confidence, or
+    recompute the Black-Litterman posterior. It combines values already stored
+    in the output of :func:`prepare_bl_calibration` and
+    :func:`run_bl_portfolio_backtest`.
+
+    Relative views remain in view space. For example, for
+    ``HML_minus_CMA`` the reported prior and posterior equilibrium returns are
+
+    .. math::
+
+        P_j \Pi_t = \Pi_{HML,t} - \Pi_{CMA,t}
+
+    and
+
+    .. math::
+
+        P_j \mu^{BL}_{t+1}
+        = \mu^{BL}_{HML,t+1} - \mu^{BL}_{CMA,t+1}.
+
+    The relative view is not rotated back into separate FF-factor rows.
 
     Parameters
     ----------
-    raw_metrics_df : DataFrame
-        Output from ``pooled_bl_forecast_evaluation`` for raw RF predictions.
-
-    calibrated_metrics_df : DataFrame
-        Output from ``pooled_bl_forecast_evaluation`` for confidence-calibrated
-        views.
+    calibration : mapping
+        Output from :func:`prepare_bl_calibration`. The function uses
+        ``view_returns``, ``raw_predictions``, ``calibrated_views``, ``gamma``,
+        and ``view_details``.
+    bl_results : mapping
+        Output from :func:`run_bl_portfolio_backtest`. The function uses
+        ``p_matrix``, ``asset_prior``, ``posterior_returns``, ``diagnostics``,
+        ``view_diagnostics_by_date``, and ``q_mode``.
+    view_names : sequence of str or None
+        Views to include. If omitted, ``calibration['view_names']`` is used;
+        if unavailable, all rows of ``bl_results['p_matrix']`` are used.
+    start, end : date-like or None
+        Optional prediction-month limits.
 
     Returns
     -------
-    comparison_df : DataFrame
-        DataFrame with three top-level column groups:
+    pandas.DataFrame
+        One row per prediction month and view, indexed by ``date``. The index
+        is a monotonic ``DatetimeIndex`` and may contain duplicate dates because
+        each month has one row per view. Main columns are:
 
-            Raw RF
-            Calibrated Views
-            Change
+        ``view_name``, ``view_type``, ``realized_return``,
+        ``predicted_return``, ``prior_equilibrium_return``,
+        ``posterior_equilibrium_return``, ``calibrated_view``, ``raw_view``,
+        ``realized_z``, ``predicted_z``, ``c_z_pred``, ``gamma_calibrated``,
+        ``gamma_used``, ``q_used``, ``q_mode``, and ``info_date``.
 
-        ``Change`` is computed as calibrated minus raw. A negative change is
-        favorable for ``rmse_over_realized_std``. Positive changes are
-        generally favorable for ``R2_z``, ``DP_BL``, ``IC``, ``IC_z``, and
-        ``DA_centered``. Only rows present in both input DataFrames are used.
-    """
-    selected_metrics = [
-        "rmse_over_realized_std",
-        "R2_z",
-        "DP_BL",
-        "IC",
-        "IC_z",
-        "DA_centered",
-    ]
+    Timing convention
+    -----------------
+    The output index is prediction/realization month ``t+1``. The prior is
+    selected at the corresponding information month ``t`` using
+    ``bl_results['diagnostics']['info_date']``. Thus no future information is
+    introduced when prior returns are aligned with predictions and outcomes.
 
-    missing_raw = [
-        metric for metric in selected_metrics
-        if metric not in raw_metrics_df.columns
-    ]
-    missing_calibrated = [
-        metric for metric in selected_metrics
-        if metric not in calibrated_metrics_df.columns
-    ]
+    Notes
+    -----
+    ``predicted_z`` and ``realized_z`` are copied from the calibration details
+    produced by the RF module. Under the frozen REGIMES convention they are
 
-    if missing_raw:
-        raise KeyError(f"Missing columns in raw_metrics_df: {missing_raw}")
-    if missing_calibrated:
-        raise KeyError(
-            "Missing columns in calibrated_metrics_df: "
-            f"{missing_calibrated}"
+    .. math::
+
+        z_{pred,t+1} = (\hat r_{t+1} - \Pi_t) / \sigma_t,
+
+        z_{real,t+1} = (r_{t+1} - \Pi_t) / \sigma_t,
+
+    where ``Pi_t`` and ``sigma_t`` are estimated from realized returns using
+    information available through ``t``.
+
+    Examples
+    --------
+    Build the table from an existing kernel-calibration BL run::
+
+        bl_kernel_analysis_df = build_bl_view_analysis_table(
+            calibration=calibration,
+            bl_results=bl_kernel_results,
+            view_names=view_names,
+            start="2000-02-28",
+            end="2025-12-31",
         )
 
-    common_index = raw_metrics_df.index.intersection(
-        calibrated_metrics_df.index
+    Inspect one relative view over a date range::
+
+        hml_cma = (
+            bl_kernel_analysis_df
+            .loc["2009":"2011"]
+            .query("view_name == 'HML_minus_CMA'")
+        )
+    """
+
+    def _as_month_end_index(obj):
+        out = obj.copy()
+        out.index = pd.to_datetime(out.index).to_period("M").to_timestamp("M")
+        return out.sort_index()
+
+    def _first_existing(columns, candidates):
+        for candidate in candidates:
+            if candidate in columns:
+                return candidate
+        return None
+
+    def _wide_to_long(df, value_name):
+        # future_stack=True uses the pandas 2.1+ implementation and avoids the
+        # deprecation warning raised by the legacy stack implementation.
+        return (
+            df.rename_axis(index="date", columns="view_name")
+            .stack(future_stack=True)
+            .rename(value_name)
+            .reset_index()
+        )
+
+    def _standardize_view_df(df, selected_views, name):
+        if not isinstance(df, pd.DataFrame):
+            raise TypeError(f"{name} must be a pandas DataFrame.")
+        out = _as_month_end_index(df)
+        missing = [view for view in selected_views if view not in out.columns]
+        if missing:
+            raise KeyError(f"{name} is missing these views: {missing}")
+        return out.loc[:, selected_views].apply(pd.to_numeric, errors="coerce")
+
+    def _view_type(row, tolerance=1e-12):
+        n_nonzero = int((row.abs() > tolerance).sum())
+        if n_nonzero == 1:
+            return "absolute"
+        if n_nonzero > 1:
+            return "relative"
+        return "empty"
+
+    def _normalize_detail_frame(frame, view_name=None):
+        """Return date/view/z/score columns from one calibration detail frame."""
+        if isinstance(frame, pd.Series):
+            frame = frame.to_frame()
+        if not isinstance(frame, pd.DataFrame):
+            return pd.DataFrame()
+
+        temp = frame.copy()
+        if isinstance(temp.index, pd.MultiIndex) or temp.index.name is not None:
+            temp = temp.reset_index()
+        elif "date" not in temp.columns:
+            temp = temp.reset_index()
+
+        date_col = _first_existing(
+            temp.columns, ["date", "prediction_date", "month", "index"]
+        )
+        if date_col is None:
+            return pd.DataFrame()
+
+        if view_name is None:
+            view_col = _first_existing(
+                temp.columns, ["view_name", "factor", "asset", "view"]
+            )
+            if view_col is None:
+                return pd.DataFrame()
+            temp = temp.rename(columns={view_col: "view_name"})
+        else:
+            temp["view_name"] = view_name
+
+        temp = temp.rename(columns={date_col: "date"})
+        temp["date"] = (
+            pd.to_datetime(temp["date"]).dt.to_period("M").dt.to_timestamp("M")
+        )
+
+        z_real_col = _first_existing(
+            temp.columns, ["z_real", "realized_z", "z_realized"]
+        )
+        z_pred_col = _first_existing(
+            temp.columns, ["z_pred", "predicted_z", "z_prediction"]
+        )
+        score_col = _first_existing(
+            temp.columns,
+            [
+                "c_z_pred", "C_z_pred", "calibration_score", "score",
+                "c_z", "calibrated_score",
+            ],
+        )
+
+        temp["realized_z"] = (
+            pd.to_numeric(temp[z_real_col], errors="coerce")
+            if z_real_col is not None else np.nan
+        )
+        temp["predicted_z"] = (
+            pd.to_numeric(temp[z_pred_col], errors="coerce")
+            if z_pred_col is not None else np.nan
+        )
+        temp["c_z_pred"] = (
+            pd.to_numeric(temp[score_col], errors="coerce")
+            if score_col is not None else np.nan
+        )
+        return temp[["date", "view_name", "realized_z", "predicted_z", "c_z_pred"]]
+
+    def _details_to_long(details, selected_views):
+        columns = ["date", "view_name", "realized_z", "predicted_z", "c_z_pred"]
+        if details is None:
+            return pd.DataFrame(columns=columns)
+
+        if isinstance(details, Mapping):
+            pieces = [
+                _normalize_detail_frame(details[view], view)
+                for view in selected_views
+                if view in details
+            ]
+            pieces = [piece for piece in pieces if not piece.empty]
+            return pd.concat(pieces, ignore_index=True) if pieces else pd.DataFrame(columns=columns)
+
+        if isinstance(details, pd.DataFrame) and isinstance(details.columns, pd.MultiIndex):
+            pieces = []
+            level_0 = set(details.columns.get_level_values(0))
+            level_1 = set(details.columns.get_level_values(1))
+            for view in selected_views:
+                if view in level_0:
+                    piece = _normalize_detail_frame(details[view], view)
+                elif view in level_1:
+                    piece = _normalize_detail_frame(details.xs(view, axis=1, level=1), view)
+                else:
+                    continue
+                if not piece.empty:
+                    pieces.append(piece)
+            return pd.concat(pieces, ignore_index=True) if pieces else pd.DataFrame(columns=columns)
+
+        return _normalize_detail_frame(details)
+
+    def _used_inputs_to_long(view_diagnostics_by_date, selected_views):
+        columns = ["date", "view_name", "gamma_used", "q_used"]
+        if not isinstance(view_diagnostics_by_date, Mapping):
+            return pd.DataFrame(columns=columns)
+
+        pieces = []
+        for date, diagnostics in view_diagnostics_by_date.items():
+            if isinstance(diagnostics, pd.Series):
+                diagnostics = diagnostics.to_frame().T
+            if not isinstance(diagnostics, pd.DataFrame):
+                continue
+
+            temp = diagnostics.copy()
+            if "view_name" not in temp.columns:
+                temp = temp.reset_index().rename(columns={temp.index.name or "index": "view_name"})
+                if "view_name" not in temp.columns:
+                    temp = temp.rename(columns={temp.columns[0]: "view_name"})
+
+            gamma_col = _first_existing(
+                temp.columns,
+                ["gamma_used", "confidence_used", "confidence", "gamma", "view_confidence"],
+            )
+            q_col = _first_existing(
+                temp.columns, ["q_used", "q_view", "q_views", "Q", "view_used", "selected_view"]
+            )
+            temp["gamma_used"] = (
+                pd.to_numeric(temp[gamma_col], errors="coerce")
+                if gamma_col is not None else np.nan
+            )
+            temp["q_used"] = (
+                pd.to_numeric(temp[q_col], errors="coerce")
+                if q_col is not None else np.nan
+            )
+            temp["date"] = pd.Timestamp(date).to_period("M").to_timestamp("M")
+            temp = temp[temp["view_name"].isin(selected_views)]
+            pieces.append(temp[columns])
+
+        return pd.concat(pieces, ignore_index=True) if pieces else pd.DataFrame(columns=columns)
+
+    p_matrix = bl_results["p_matrix"].copy().astype(float)
+    if view_names is None:
+        view_names = calibration.get("view_names", list(p_matrix.index))
+    views = list(view_names)
+
+    missing_views = [view for view in views if view not in p_matrix.index]
+    if missing_views:
+        raise KeyError(
+            "The following views are missing from bl_results['p_matrix']: "
+            f"{missing_views}"
+        )
+    p_matrix = p_matrix.loc[views]
+    asset_names = list(p_matrix.columns)
+
+    realized_views = _standardize_view_df(
+        calibration["view_returns"], views, "calibration['view_returns']"
+    )
+    raw_predictions = _standardize_view_df(
+        calibration["raw_predictions"], views, "calibration['raw_predictions']"
+    )
+    calibrated_views = _standardize_view_df(
+        calibration["calibrated_views"], views, "calibration['calibrated_views']"
+    )
+    gamma_calibrated = _standardize_view_df(
+        calibration["gamma"], views, "calibration['gamma']"
     )
 
-    raw = raw_metrics_df.loc[common_index, selected_metrics].copy()
-    calibrated = calibrated_metrics_df.loc[
-        common_index, selected_metrics
-    ].copy()
-    change = calibrated - raw
-
-    return pd.concat(
-        {
-            "Raw RF": raw,
-            "Calibrated Views": calibrated,
-            "Change": change,
-        },
-        axis=1,
+    posterior_asset = _as_month_end_index(bl_results["posterior_returns"])
+    missing_assets = [asset for asset in asset_names if asset not in posterior_asset.columns]
+    if missing_assets:
+        raise KeyError(
+            "bl_results['posterior_returns'] is missing these assets: "
+            f"{missing_assets}"
+        )
+    posterior_asset = posterior_asset.loc[:, asset_names].astype(float)
+    posterior_view = pd.DataFrame(
+        posterior_asset.to_numpy() @ p_matrix.to_numpy().T,
+        index=posterior_asset.index,
+        columns=views,
     )
 
+    asset_prior = _as_month_end_index(bl_results["asset_prior"])
+    asset_prior = asset_prior.loc[:, asset_names].astype(float)
+
+    diagnostics = bl_results["diagnostics"].copy()
+    diagnostics.index = pd.to_datetime(diagnostics.index).to_period("M").to_timestamp("M")
+    if "info_date" not in diagnostics.columns:
+        raise KeyError("bl_results['diagnostics'] must contain 'info_date'.")
+    date_info = diagnostics[["info_date"]].dropna().copy()
+    date_info["info_date"] = (
+        pd.to_datetime(date_info["info_date"]).dt.to_period("M").dt.to_timestamp("M")
+    )
+
+    prior_rows = []
+    for prediction_date, info_row in date_info.iterrows():
+        info_date = info_row["info_date"]
+        if info_date not in asset_prior.index:
+            continue
+        prior_in_view_space = p_matrix @ asset_prior.loc[info_date, asset_names]
+        prior_in_view_space.name = prediction_date
+        prior_rows.append(prior_in_view_space)
+    prior_view = pd.DataFrame(prior_rows, columns=views).sort_index()
+    prior_view.index.name = "date"
+
+    parts = [
+        _wide_to_long(realized_views, "realized_return"),
+        _wide_to_long(raw_predictions, "predicted_return"),
+        _wide_to_long(prior_view, "prior_equilibrium_return"),
+        _wide_to_long(posterior_view, "posterior_equilibrium_return"),
+        _wide_to_long(calibrated_views, "calibrated_view"),
+        _wide_to_long(raw_predictions, "raw_view"),
+        _wide_to_long(gamma_calibrated, "gamma_calibrated"),
+    ]
+    table = parts[0]
+    for part in parts[1:]:
+        table = table.merge(
+            part, on=["date", "view_name"], how="outer", validate="one_to_one"
+        )
+
+    info_long = date_info.rename_axis("date").reset_index()
+    table = table.merge(info_long, on="date", how="left", validate="many_to_one")
+
+    calibration_details = _details_to_long(calibration.get("view_details"), views)
+    if not calibration_details.empty:
+        calibration_details = (
+            calibration_details
+            .sort_values(["date", "view_name"])
+            .drop_duplicates(["date", "view_name"], keep="last")
+        )
+        table = table.merge(
+            calibration_details,
+            on=["date", "view_name"],
+            how="left",
+            validate="one_to_one",
+        )
+    else:
+        table["realized_z"] = np.nan
+        table["predicted_z"] = np.nan
+        table["c_z_pred"] = np.nan
+
+    used_inputs = _used_inputs_to_long(
+        bl_results.get("view_diagnostics_by_date", {}), views
+    )
+    if not used_inputs.empty:
+        used_inputs = (
+            used_inputs
+            .sort_values(["date", "view_name"])
+            .drop_duplicates(["date", "view_name"], keep="last")
+        )
+        table = table.merge(
+            used_inputs,
+            on=["date", "view_name"],
+            how="left",
+            validate="one_to_one",
+        )
+    else:
+        table["gamma_used"] = np.nan
+        table["q_used"] = np.nan
+
+    q_mode = bl_results.get("q_mode")
+    if q_mode in {"raw", "calibrated"}:
+        table["gamma_used"] = table["gamma_used"].fillna(table["gamma_calibrated"])
+    if q_mode in {"raw", "raw_fixed_confidence"}:
+        table["q_used"] = table["q_used"].fillna(table["raw_view"])
+    elif q_mode in {"calibrated", "calibrated_q_fixed_confidence"}:
+        table["q_used"] = table["q_used"].fillna(table["calibrated_view"])
+
+    table["q_mode"] = q_mode
+    table["view_type"] = table["view_name"].map(p_matrix.apply(_view_type, axis=1))
+
+    if start is not None:
+        start_date = pd.Timestamp(start).to_period("M").to_timestamp("M")
+        table = table[table["date"] >= start_date]
+    if end is not None:
+        end_date = pd.Timestamp(end).to_period("M").to_timestamp("M")
+        table = table[table["date"] <= end_date]
+
+    final_columns = [
+        "date", "info_date", "view_name", "view_type",
+        "realized_return", "predicted_return",
+        "prior_equilibrium_return", "posterior_equilibrium_return",
+        "calibrated_view", "raw_view", "realized_z", "predicted_z",
+        "c_z_pred", "gamma_calibrated", "gamma_used", "q_used", "q_mode",
+    ]
+    for column in final_columns:
+        if column not in table.columns:
+            table[column] = np.nan
+
+    table = (
+        table.loc[:, final_columns]
+        .sort_values(["date", "view_name"])
+        .set_index("date")
+    )
+    table.index.name = "date"
+    return table
+
+# -----------------------------------------------------------------------------
+# 10. Portfolio comparison
+# -----------------------------------------------------------------------------
+
+def portfolio_performance_statistics(returns, periods_per_year=12, risk_free_rate=0.0):
+    """Compute realized performance statistics for one return series.
+
+    Parameters
+    ----------
+    returns : array-like or pandas.Series
+        Simple periodic portfolio returns.
+    periods_per_year : int
+        Annualization frequency, normally 12 for monthly returns.
+    risk_free_rate : float
+        Annual risk-free rate used in Sharpe and Sortino ratios.
+
+    Returns
+    -------
+    pandas.Series
+        Total return, annualized return and volatility, Sharpe, Sortino,
+        maximum drawdown, positive-period fraction, and observation count.
+
+    Examples
+    --------
+    >>> stats = portfolio_performance_statistics(
+    ...     bl_results["portfolio_returns"], periods_per_year=12
+    ... )
+    """
+    r = pd.Series(returns, dtype=float).dropna()
+    wealth = (1 + r).cumprod()
+    annual_return = wealth.iloc[-1] ** (periods_per_year / len(r)) - 1
+    annual_vol = r.std(ddof=1) * np.sqrt(periods_per_year)
+    drawdown = wealth / wealth.cummax() - 1
+    downside = r[r < 0].std(ddof=1) * np.sqrt(periods_per_year)
+    return pd.Series({
+        "total_return": wealth.iloc[-1] - 1,
+        "annualized_return": annual_return,
+        "annualized_volatility": annual_vol,
+        "sharpe": (annual_return - risk_free_rate) / annual_vol if annual_vol > 0 else np.nan,
+        "sortino": (annual_return - risk_free_rate) / downside if pd.notna(downside) and downside > 0 else np.nan,
+        "max_drawdown": drawdown.min(),
+        "positive_period_fraction": (r > 0).mean(),
+        "n_obs": len(r),
+    })
+
+
+def compare_portfolios(portfolio_returns: Mapping[str, pd.Series], periods_per_year=12, risk_free_rate=0.0):
+    """Compare multiple portfolios using identical realized statistics.
+
+    Parameters
+    ----------
+    portfolio_returns : mapping[str, pandas.Series]
+        Portfolio label to periodic return series.
+    periods_per_year : int
+        Annualization frequency.
+    risk_free_rate : float
+        Annual risk-free rate.
+
+    Returns
+    -------
+    pandas.DataFrame
+        One row per portfolio and one column per performance metric.
+
+    Examples
+    --------
+    >>> comparison = compare_portfolios({
+    ...     "BL": bl_results["portfolio_returns"],
+    ...     "Equal Weight": bl_results["equal_weight_returns"],
+    ... })
+    """
+    return pd.DataFrame({
+        name: portfolio_performance_statistics(series, periods_per_year, risk_free_rate)
+        for name, series in portfolio_returns.items()
+    }).T
+
+
+def align_portfolio_returns(portfolio_returns: Mapping[str, pd.Series], how="inner"):
+    """Align named portfolio return series into one DataFrame.
+
+    Parameters
+    ----------
+    portfolio_returns : mapping[str, pandas.Series]
+        Named return series.
+    how : {'inner', 'outer'}
+        Date-index join rule.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Aligned portfolio returns.
+    """
+    return pd.concat(portfolio_returns, axis=1, join=how).sort_index()
+
+
+# -----------------------------------------------------------------------------
+# 11. Plotting
+# -----------------------------------------------------------------------------
+
+def plot_cumulative_returns(portfolio_returns, title="Cumulative portfolio performance", figsize=(11, 6), log_scale=False):
+    """Plot cumulative wealth for one or more portfolios.
+
+    Returns
+    -------
+    tuple[matplotlib.figure.Figure, matplotlib.axes.Axes]
+
+    Examples
+    --------
+    >>> fig, ax = plot_cumulative_returns({
+    ...     "BL": bl_results["portfolio_returns"],
+    ...     "Equal Weight": bl_results["equal_weight_returns"],
+    ... })
+    """
+    aligned = align_portfolio_returns(portfolio_returns, how="outer")
+    wealth = (1 + aligned.fillna(0)).cumprod()
+    fig, ax = plt.subplots(figsize=figsize)
+    wealth.plot(ax=ax)
+    ax.set_title(title); ax.set_xlabel("Date"); ax.set_ylabel("Growth of 1")
+    if log_scale: ax.set_yscale("log")
+    ax.grid(True, alpha=0.3); fig.tight_layout()
+    return fig, ax
+
+
+
+def plot_cumulative_returns_interactive(
+    portfolio_returns,
+    title="Cumulative portfolio performance",
+    log_scale=False,
+    initial_models=None,
+    use_selector=True,
+):
+    """Create an interactive cumulative-performance chart.
+
+    The preferred notebook display uses an optional multi-select control so
+    several models can be shown or hidden simultaneously. When ipywidgets or
+    Plotly FigureWidget support is unavailable, the function returns a regular
+    Plotly figure; users can still keep any combination of models visible by
+    clicking legend entries (double-click isolates one trace).
+
+    Parameters
+    ----------
+    portfolio_returns : mapping[str, pandas.Series]
+        Named periodic return series.
+    title : str
+        Chart title.
+    log_scale : bool
+        Use a logarithmic wealth axis.
+    initial_models : sequence of str or None
+        Models initially visible. None shows every model.
+    use_selector : bool
+        If True, attempt to return an ``ipywidgets.SelectMultiple`` control
+        together with a Plotly FigureWidget.
+
+    Returns
+    -------
+    ipywidgets.VBox or plotly.graph_objects.Figure
+        Notebook-ready interactive object.
+
+    Notes
+    -----
+    A native Plotly dropdown is single-select and cannot represent arbitrary
+    simultaneous combinations. The SelectMultiple control is therefore used
+    when available. The Plotly legend remains available in every mode.
+    """
+    try:
+        import plotly.graph_objects as go
+    except ImportError as exc:
+        raise ImportError(
+            "Interactive plotting requires plotly. Install it in the active environment."
+        ) from exc
+
+    aligned = align_portfolio_returns(portfolio_returns, how="outer")
+    wealth = (1.0 + aligned.fillna(0.0)).cumprod()
+    models = list(wealth.columns)
+    selected = models if initial_models is None else [m for m in initial_models if m in models]
+
+    fig = go.Figure()
+    for model in models:
+        fig.add_trace(
+            go.Scatter(
+                x=wealth.index,
+                y=wealth[model],
+                mode="lines",
+                name=str(model),
+                visible=model in selected,
+            )
+        )
+
+    fig.update_layout(
+        title=title,
+        xaxis_title="Date",
+        yaxis_title="Growth of 1",
+        hovermode="x unified",
+        legend_title_text="Models",
+        template="plotly_white",
+    )
+    if log_scale:
+        fig.update_yaxes(type="log")
+
+    if not use_selector:
+        return fig
+
+    try:
+        import ipywidgets as widgets
+        from IPython.display import display
+
+        fig_widget = go.FigureWidget(fig)
+        selector = widgets.SelectMultiple(
+            options=models,
+            value=tuple(selected),
+            description="Models",
+            rows=min(max(len(models), 4), 12),
+            layout=widgets.Layout(width="45%"),
+        )
+
+        def _update_visibility(change):
+            chosen = set(change["new"])
+            with fig_widget.batch_update():
+                for trace in fig_widget.data:
+                    trace.visible = trace.name in chosen
+
+        selector.observe(_update_visibility, names="value")
+        return widgets.VBox([selector, fig_widget])
+    except Exception:
+        # A regular Plotly figure remains fully interactive through its legend.
+        return fig
+
+
+def plot_drawdowns_interactive(
+    portfolio_returns,
+    title="Portfolio drawdowns",
+    initial_models=None,
+    use_selector=True,
+):
+    """Interactive drawdown chart with multi-model selection when available."""
+    try:
+        import plotly.graph_objects as go
+    except ImportError as exc:
+        raise ImportError("Interactive plotting requires plotly.") from exc
+
+    aligned = align_portfolio_returns(portfolio_returns, how="outer")
+    wealth = (1.0 + aligned.fillna(0.0)).cumprod()
+    drawdowns = wealth / wealth.cummax() - 1.0
+    models = list(drawdowns.columns)
+    selected = models if initial_models is None else [m for m in initial_models if m in models]
+
+    fig = go.Figure()
+    for model in models:
+        fig.add_trace(go.Scatter(
+            x=drawdowns.index,
+            y=drawdowns[model],
+            mode="lines",
+            name=str(model),
+            visible=model in selected,
+        ))
+    fig.update_layout(
+        title=title,
+        xaxis_title="Date",
+        yaxis_title="Drawdown",
+        hovermode="x unified",
+        legend_title_text="Models",
+        template="plotly_white",
+    )
+
+    if not use_selector:
+        return fig
+    try:
+        import ipywidgets as widgets
+        fig_widget = go.FigureWidget(fig)
+        selector = widgets.SelectMultiple(
+            options=models,
+            value=tuple(selected),
+            description="Models",
+            rows=min(max(len(models), 4), 12),
+            layout=widgets.Layout(width="45%"),
+        )
+        def _update_visibility(change):
+            chosen = set(change["new"])
+            with fig_widget.batch_update():
+                for trace in fig_widget.data:
+                    trace.visible = trace.name in chosen
+        selector.observe(_update_visibility, names="value")
+        return widgets.VBox([selector, fig_widget])
+    except Exception:
+        return fig
+
+
+def plot_drawdowns(portfolio_returns, title="Portfolio drawdowns", figsize=(11, 5)):
+    """Plot portfolio drawdowns through time.
+
+    Returns
+    -------
+    tuple[matplotlib.figure.Figure, matplotlib.axes.Axes]
+    """
+    aligned = align_portfolio_returns(portfolio_returns, how="outer")
+    wealth = (1 + aligned.fillna(0)).cumprod()
+    dd = wealth / wealth.cummax() - 1
+    fig, ax = plt.subplots(figsize=figsize)
+    dd.plot(ax=ax)
+    ax.set_title(title); ax.set_xlabel("Date"); ax.set_ylabel("Drawdown")
+    ax.grid(True, alpha=0.3); fig.tight_layout()
+    return fig, ax
+
+
+def plot_portfolio_weights(weights_df, title="Portfolio weights", figsize=(12, 6), stacked=False):
+    """Plot optimized asset weights through time.
+
+    Parameters
+    ----------
+    weights_df : pandas.DataFrame
+        Date-indexed asset weights.
+    stacked : bool
+        Plot a stacked area chart when True; otherwise plot lines.
+
+    Returns
+    -------
+    tuple[matplotlib.figure.Figure, matplotlib.axes.Axes]
+    """
+    fig, ax = plt.subplots(figsize=figsize)
+    weights_df.plot.area(ax=ax, stacked=True) if stacked else weights_df.plot(ax=ax)
+    ax.set_title(title); ax.set_xlabel("Date"); ax.set_ylabel("Weight")
+    ax.axhline(0, linewidth=1); ax.grid(True, alpha=0.3); fig.tight_layout()
+    return fig, ax
+
+
+def plot_turnover(weights_df, title="Portfolio turnover", figsize=(11, 4)):
+    """Compute and plot one-way portfolio turnover.
+
+    Turnover is defined as ``0.5 * sum(abs(w_t - w_{t-1}))``.
+
+    Returns
+    -------
+    tuple[pandas.Series, matplotlib.figure.Figure, matplotlib.axes.Axes]
+        Turnover series, figure, and axes.
+    """
+    turnover = 0.5 * weights_df.diff().abs().sum(axis=1)
+    fig, ax = plt.subplots(figsize=figsize)
+    turnover.plot(ax=ax)
+    ax.set_title(title); ax.set_xlabel("Date"); ax.set_ylabel("Turnover")
+    ax.grid(True, alpha=0.3); fig.tight_layout()
+    return turnover, fig, ax
+
+
+def plot_metric_comparison(comparison_df, metrics=None, title="Portfolio metric comparison", figsize=(11, 6)):
+    """Plot selected columns from :func:`compare_portfolios`.
+
+    Parameters
+    ----------
+    comparison_df : pandas.DataFrame
+        Output from :func:`compare_portfolios`.
+    metrics : sequence of str or None
+        Metrics to display.
+    title, figsize : optional
+        Plot formatting.
+
+    Returns
+    -------
+    tuple[matplotlib.figure.Figure, matplotlib.axes.Axes]
+    """
+    metrics = metrics or ["annualized_return", "annualized_volatility", "sharpe", "sortino", "max_drawdown"]
+    fig, ax = plt.subplots(figsize=figsize)
+    comparison_df[metrics].T.plot(kind="bar", ax=ax)
+    ax.set_title(title); ax.set_xlabel("Metric"); ax.set_ylabel("Value")
+    ax.axhline(0, linewidth=1); ax.tick_params(axis="x", rotation=45)
+    fig.tight_layout(); return fig, ax

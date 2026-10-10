@@ -254,25 +254,48 @@ Example 8: Compare and graph portfolios
 
 Confidence and Q specifications
 -------------------------------
+
 ``q_mode='raw'``
     Q is the raw RF prediction. Empirical walk-forward gamma enters only
-    through Idzorek Omega. Confidence enters once.
+    through Idzorek Omega. Confidence therefore affects Omega but does not
+    shrink Q.
 
 ``q_mode='raw_fixed_confidence'``
-    Q is the raw RF prediction and Idzorek Omega uses a fixed confidence rather
-    than empirical gamma. With ``fixed_confidence=0.5``, this reproduces the
-    original diagonal He-Litterman uncertainty scale under the shortcut
-    mapping. Because this mode does not require gamma or calibrated views, it
-    can retain the initial months before empirical calibration becomes
-    available.
+    Q is the raw RF prediction and Idzorek Omega uses a user-specified
+    fixed confidence rather than empirical gamma. Because this mode does
+    not require empirical gamma or calibrated views, it can retain the
+    initial months before empirical calibration becomes available.
+
+    Under the Walters/Idzorek shortcut,
+
+        Omega_k = tau * ((1 - c_k) / c_k) * (P_k Sigma P_k')
+
+    so ``fixed_confidence=0.5`` gives
+
+        Omega_k = tau * (P_k Sigma P_k')
+
+    which reproduces the original diagonal He-Litterman uncertainty scale.
 
 ``q_mode='calibrated'``
-    Q is first shrunk toward equilibrium by gamma, and gamma is also used in
-    Idzorek Omega. This is a deliberately conservative double-shrinkage case.
+    Q is first shrunk toward equilibrium using the empirical calibrated
+    confidence gamma, and the same empirical gamma is also used in
+    Idzorek Omega. This is the deliberately conservative double-shrinkage
+    specification: calibration affects both Q and Omega.
 
-``q_mode='calibrated_q_unit_confidence'``
-    Q is the confidence-calibrated view and Idzorek confidence is set close to
-    one. This isolates Q shrinkage from Omega shrinkage.
+``q_mode='calibrated_q_fixed_confidence'``
+    Q is the confidence-calibrated (shrunk) view, while Idzorek Omega uses
+    a user-specified fixed confidence rather than the empirical gamma.
+    This separates calibration of the view level Q from the confidence
+    assigned to that view through Omega.
+
+    ``fixed_confidence=0.5`` reproduces the diagonal He-Litterman Omega
+    scale while retaining the calibrated Q.
+
+    ``fixed_confidence=1.0`` represents effectively unit confidence in
+    the calibrated Q. Numerically, the Idzorek helper clips confidence
+    below one, so Omega becomes very small rather than exactly zero and
+    the posterior view approaches the calibrated Q.
+
 
 Section map
 -----------
@@ -987,19 +1010,40 @@ def build_bl_view_inputs(
         Progressive Sigma_t indexed by information month.
     tau : float
         Black-Litterman prior scaling parameter.
+
     q_mode : {'raw', 'raw_fixed_confidence', 'calibrated',
-               'calibrated_q_unit_confidence'}
-        ``raw`` uses the raw RF forecast as Q and walk-forward empirical gamma
-        in Idzorek Omega. ``raw_fixed_confidence`` uses the raw RF forecast and
-        a user-specified fixed confidence, so no empirical gamma or calibrated
-        view is required. ``calibrated`` uses the confidence-shrunk Q and gamma
-        in Omega. ``calibrated_q_unit_confidence`` uses the calibrated Q and
-        sets Idzorek confidence close to one.
+              'calibrated_q_fixed_confidence'}
+        Controls how the view Q and view uncertainty Omega are constructed.
+
+        ``raw`` uses the raw RF forecast as Q and empirical walk-forward
+        gamma in Idzorek Omega.
+
+        ``raw_fixed_confidence`` uses the raw RF forecast as Q and a
+        user-specified fixed confidence in Idzorek Omega.
+
+        ``calibrated`` uses the confidence-calibrated (shrunk) Q and also
+        uses empirical gamma in Idzorek Omega. This is the double-shrinkage
+        specification.
+
+        ``calibrated_q_fixed_confidence`` uses the confidence-calibrated
+        (shrunk) Q but uses a user-specified fixed confidence in Idzorek
+        Omega. This separates Q calibration from Omega confidence.
+
     fixed_confidence : float, mapping, or pandas.Series
-        Confidence used only when ``q_mode='raw_fixed_confidence'``. A scalar
-        applies to every view; a mapping/Series may specify view-specific
-        values. ``fixed_confidence=0.5`` reproduces the original diagonal
+        Confidence used when ``q_mode='raw_fixed_confidence'`` or
+        ``q_mode='calibrated_q_fixed_confidence'``.
+
+        A scalar applies to every view; a mapping or Series may specify
+        view-specific values.
+
+        Values must lie in (0, 1]. The Idzorek helper clips exact unit
+        confidence slightly below one for numerical stability.
+
+        ``fixed_confidence=0.5`` reproduces the original diagonal
         He-Litterman uncertainty scale under the Walters/Idzorek shortcut.
+
+        ``fixed_confidence=1.0`` represents effectively unit confidence,
+        producing an Omega close to zero.
 
     Returns
     -------
@@ -1041,8 +1085,8 @@ def build_bl_view_inputs(
                 raise ValueError(
                     "fixed_confidence is missing values for views: " + str(missing)
                 )
-        if ((c_t <= 0) | (c_t >= 1)).any():
-            raise ValueError("fixed_confidence values must lie strictly between 0 and 1.")
+        if ((c_t <= 0) | (c_t > 1)).any():
+            raise ValueError("fixed_confidence values must lie in (0, 1].")
 
     elif q_mode == "calibrated":
         calibrated = _month_end(calibration_bundle["calibrated_views"])
@@ -1050,15 +1094,38 @@ def build_bl_view_inputs(
         q_t = calibrated.loc[pred_date, list(view_names)].astype(float)
         c_t = gamma.loc[pred_date, list(view_names)].astype(float)
 
-    elif q_mode == "calibrated_q_unit_confidence":
+    elif q_mode == "calibrated_q_fixed_confidence":
         calibrated = _month_end(calibration_bundle["calibrated_views"])
         q_t = calibrated.loc[pred_date, list(view_names)].astype(float)
-        c_t = pd.Series(1 - 1e-6, index=view_names, dtype=float)
+    
+        if np.isscalar(fixed_confidence):
+            c_t = pd.Series(
+                float(fixed_confidence),
+                index=view_names,
+                dtype=float,
+            )
+        else:
+            c_t = (
+                pd.Series(fixed_confidence, dtype=float)
+                .reindex(view_names)
+            )
+    
+            if c_t.isna().any():
+                missing = list(c_t.index[c_t.isna()])
+                raise ValueError(
+                    "fixed_confidence is missing values for views: "
+                    + str(missing)
+                )
+    
+        if ((c_t <= 0) | (c_t > 1)).any():
+            raise ValueError(
+                "fixed_confidence values must lie in (0, 1]."
+            )
 
     else:
         raise ValueError(
             "q_mode must be 'raw', 'raw_fixed_confidence', 'calibrated', "
-            "or 'calibrated_q_unit_confidence'."
+            "or 'calibrated_q_fixed_confidence'."
         )
 
     omega_t = idzorek_omega(sigma_t, p_matrix, c_t, tau)
@@ -1347,10 +1414,15 @@ def run_bl_portfolio_backtest(
     q_mode : str
         Raw-Q baseline, raw-Q fixed-confidence benchmark, or one of the
         calibrated-Q alternatives.
+
     fixed_confidence : float, mapping, or pandas.Series
-        Used only for ``q_mode='raw_fixed_confidence'``. The default 0.5 gives
-        the original diagonal He-Litterman Omega scale under the implemented
-        Idzorek/Walters shortcut and permits use of pre-calibration months.
+        Used for ``q_mode='raw_fixed_confidence'`` and
+        ``q_mode='calibrated_q_fixed_confidence'``.
+    
+        ``fixed_confidence=0.5`` corresponds to the diagonal
+        He-Litterman Omega scale. ``fixed_confidence=1.0`` represents
+        effectively unit view confidence; the Idzorek helper clips it
+        slightly below one for numerical stability.
     optimizer_objective : str
         Objective passed to :func:`optimize_bl_posterior`.
     risk_aversion, risk_free_rate : float
@@ -1423,7 +1495,7 @@ def run_bl_portfolio_backtest(
             .index
         )
         dates = dates.intersection(valid_gamma_dates)
-    elif q_mode in ("calibrated", "calibrated_q_unit_confidence"):
+    elif q_mode in ("calibrated", "calibrated_q_fixed_confidence"):
         valid_calibrated_dates = (
             _month_end(calibration_bundle["calibrated_views"])
             .reindex(columns=view_names)
@@ -1442,7 +1514,7 @@ def run_bl_portfolio_backtest(
     elif q_mode != "raw_fixed_confidence":
         raise ValueError(
             "q_mode must be 'raw', 'raw_fixed_confidence', 'calibrated', "
-            "or 'calibrated_q_unit_confidence'."
+            "or 'calibrated_q_fixed_confidence'."
         )
 
     if start is not None:
@@ -2199,7 +2271,7 @@ def build_bl_view_analysis_table(
         table["gamma_used"] = table["gamma_used"].fillna(table["gamma_calibrated"])
     if q_mode in {"raw", "raw_fixed_confidence"}:
         table["q_used"] = table["q_used"].fillna(table["raw_view"])
-    elif q_mode in {"calibrated", "calibrated_q_unit_confidence"}:
+    elif q_mode in {"calibrated", "calibrated_q_fixed_confidence"}:
         table["q_used"] = table["q_used"].fillna(table["calibrated_view"])
 
     table["q_mode"] = q_mode
