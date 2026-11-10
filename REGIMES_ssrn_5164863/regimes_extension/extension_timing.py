@@ -115,6 +115,7 @@ class FactorTimingWeights:
     start_date,
     percentile=20,
     distance_metric="euclidean",
+    exclusion_months=36,
     ) -> pd.DataFrame:
 
         """
@@ -127,6 +128,8 @@ class FactorTimingWeights:
         distance_metric : {"euclidean", "mahalanobis"}, default "euclidean"
             Distance measure used to identify historically similar
             economic states.
+        exclusion_months : int, default 36
+            Exclude the most recent months before T from percentile selection.
         """
     
         ff6 = self.ff6_df.copy()
@@ -182,7 +185,19 @@ class FactorTimingWeights:
             if distances_df.empty:
                 continue
     
-            distances = distances_df["distance"].dropna()
+            exclusion_start = (
+                pd.Timestamp(T)
+                - pd.DateOffset(months=exclusion_months)
+            )
+
+            eligible_distances_df = distances_df.loc[
+                distances_df.index < exclusion_start
+            ].copy()
+
+            if eligible_distances_df.empty:
+                continue
+
+            distances = eligible_distances_df["distance"].dropna()
     
             if distances.empty:
                 continue
@@ -196,8 +211,8 @@ class FactorTimingWeights:
                     factor_percentile,
                 )
     
-                M_perc = distances_df.loc[
-                    distances_df["distance"] <= cutoff
+                M_perc = eligible_distances_df.loc[
+                    eligible_distances_df["distance"] <= cutoff
                 ].index
     
                 if len(M_perc) == 0:
@@ -245,6 +260,7 @@ class FactorTimingWeights:
             predict="average",
             percentile_start=10,
             percentile_step=5,
+            exclusion_months=36,
             macro_df=None,
             regression_cols=None,
             features_df=None,
@@ -256,7 +272,9 @@ class FactorTimingWeights:
         """
         Adaptive percentile timing rule.
         Uses different scan methods based on simple average comparison or normal/non-parametric test
-        to determine optimal percentile for prediction
+        to determine optimal percentile for prediction.
+        The most recent exclusion_months before each target date are excluded
+        from distance-based percentile selection.
 
         Returns
         -------
@@ -433,9 +451,13 @@ class FactorTimingWeights:
                 min_obs = max(30, 5 * (n_regressors + 1))
         
             # -----------------------------
-            # Historical dates t < T
+            # Historical dates before the exclusion window
             # -----------------------------
-            hist_dates = econ.index[econ.index < T]
+            exclusion_start = (
+                pd.Timestamp(T)
+                - pd.DateOffset(months=exclusion_months)
+            )
+            hist_dates = econ.index[econ.index < exclusion_start]
         
             if len(hist_dates) == 0:
                 return np.nan, None
@@ -696,16 +718,28 @@ class FactorTimingWeights:
             
             if distances_df.empty:
                 return pd.Series(dtype=float)
+
+            exclusion_start = (
+                pd.Timestamp(target_econ_date)
+                - pd.DateOffset(months=exclusion_months)
+            )
+
+            eligible_distances_df = distances_df.loc[
+                distances_df.index < exclusion_start
+            ].copy()
+
+            if eligible_distances_df.empty:
+                return pd.Series(dtype=float)
         
-            distances = distances_df["distance"].dropna()
+            distances = eligible_distances_df["distance"].dropna()
         
             if distances.empty:
                 return pd.Series(dtype=float)
         
             cutoff = np.percentile(distances, percentile)
         
-            M_perc = distances_df.loc[
-                distances_df["distance"] <= cutoff
+            M_perc = eligible_distances_df.loc[
+                eligible_distances_df["distance"] <= cutoff
             ].index
         
             factor_return_dates = (
@@ -989,6 +1023,7 @@ def compute_simple_factor_timing(
     percentile=20,
     factor_cols=None,
     distance_metric="euclidean",
+    exclusion_months=36,
 ):
     """
     Functional wrapper around ``FactorTimingWeights.simple``.
@@ -1003,6 +1038,7 @@ def compute_simple_factor_timing(
         start_date=start_date,
         percentile=percentile,
         distance_metric=distance_metric,
+        exclusion_months=exclusion_months,
     )
 
     
@@ -1039,6 +1075,7 @@ def compute_optimal_percentile_timing(
     predict="average",
     percentile_start=10,
     percentile_step=5,
+    exclusion_months=36,
     macro_df=None,
     regression_cols=None,
     features_df=None,
@@ -1054,6 +1091,8 @@ def compute_optimal_percentile_timing(
 
     Parameters
     ----------
+    exclusion_months : int, default 36
+        Exclude the most recent months before T from percentile selection.
     n_jobs : int, default 1
         ``1`` runs sequentially. Positive values or ``-1`` use joblib.
     verbose : int, default 0
@@ -1084,6 +1123,7 @@ def compute_optimal_percentile_timing(
         "predict": predict,
         "percentile_start": percentile_start,
         "percentile_step": percentile_step,
+        "exclusion_months": exclusion_months,
         "macro_df": macro_df,
         "regression_cols": regression_cols,
         "features_df": features_df,

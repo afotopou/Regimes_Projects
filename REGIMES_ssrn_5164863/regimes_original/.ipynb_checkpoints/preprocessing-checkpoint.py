@@ -190,7 +190,7 @@ def build_us_equity_proxy(
         start=start,
         end=(end_timestamp + pd.Timedelta(days=5)).strftime("%Y-%m-%d"),
         interval="1mo",
-        auto_adjust=True,
+        auto_adjust=False,
         progress=False,
         multi_level_index=False,
     )
@@ -344,7 +344,6 @@ def get_bond_returns(
         start=start,
         end=(end_timestamp + pd.Timedelta(days=5)).strftime("%Y-%m-%d"),
         interval="1mo",
-        #auto_adjust=True,
         auto_adjust=False,
         progress=False,
         multi_level_index=False,
@@ -631,6 +630,55 @@ def build_regimes_original_raw_data(
     return raw_data_df
 
 
+def load_regimes_original_raw_data_from_csv(
+    input_csv_path: str | Path,
+) -> pd.DataFrame:
+    """
+    Load a previously saved REGIMES Original raw-data CSV.
+
+    Parameters
+    ----------
+    input_csv_path : str or pathlib.Path
+        Path to a CSV previously written from
+        ``build_regimes_original_raw_data()``.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Raw monthly macro/market panel with a sorted monthly-start
+        DatetimeIndex.
+
+    Notes
+    -----
+    This function performs no external API downloads. It is intended
+    to reload a cached raw-data file created by
+    ``build_regimes_original_raw_data()``.
+    """
+    input_path = Path(input_csv_path)
+
+    if not input_path.exists():
+        raise FileNotFoundError(input_path)
+
+    raw_data_df = pd.read_csv(
+        input_path,
+        index_col=0,
+        parse_dates=True,
+    )
+
+    raw_data_df.index = (
+        pd.to_datetime(raw_data_df.index)
+        .to_period("M")
+        .to_timestamp(how="start")
+    )
+
+    raw_data_df = raw_data_df.sort_index()
+
+    return raw_data_df
+
+
+
+
+
 def compare_raw_data_to_backup(
     new_raw_data_df: pd.DataFrame,
     backup_csv_path: str | Path,
@@ -732,3 +780,135 @@ def compare_raw_data_to_backup(
     summary_df = pd.DataFrame(rows).set_index("column")
 
     return summary_df, differences_df
+
+def compute_z_scores(raw_data_df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Compute raw and winsorized rolling z-scores for every raw economic variable.
+    
+    Methodology
+    -----------
+    For each column x_t:
+    
+    1. Compute the 12-month change: x_t - x_(t-12).
+    2. Compute the rolling 120-month mean of that change.
+    3. Compute the rolling 120-month standard deviation of that change.
+    4. Compute the rolling z-score:
+    
+           z_t = (diff_1y_t - rolling_mean_t) / rolling_std_t
+    
+    5. Winsorize the result to the interval [-3, 3].
+
+
+    Parameters
+    ----------
+    raw_data_df : pandas.DataFrame
+        Raw monthly macroeconomic and market variables.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Raw z-scores named ``<column>_z`` followed by winsorized z-scores
+        named ``<column>_z_wins``.
+
+    Notes
+    -----
+    This reproduces the original notebook exactly. No methodological change
+    is introduced.
+    """
+    z_raw_df = pd.DataFrame(index=raw_data_df.index)
+    z_wins_df = pd.DataFrame(index=raw_data_df.index)
+
+    for column in raw_data_df.columns:
+        series = raw_data_df[column]
+        diff_1y = series - series.shift(12)
+
+        rolling_mean = diff_1y.rolling(120).mean()
+        rolling_std = diff_1y.rolling(120).std()
+        
+        z_score = (diff_1y - rolling_mean) / rolling_std
+
+        z_raw_df[column] = z_score
+        z_wins_df[column] = z_score.clip(-3, 3)
+
+    z_raw_df.columns = [f"{column}_z" for column in z_raw_df.columns]
+    z_wins_df.columns = [
+        f"{column}_z_wins" for column in z_wins_df.columns
+    ]
+
+    return pd.concat([z_raw_df, z_wins_df], axis=1)
+
+
+def build_regimes_original_economic_variables(
+    raw_data_df: pd.DataFrame,
+    *,
+    output_excel_path: str | Path | None = None,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """
+    Build the final economic-variable panel used by REGIMES Original.
+
+    Parameters
+    ----------
+    raw_data_df : pandas.DataFrame
+        Raw monthly panel returned by
+        ``build_regimes_original_raw_data``.
+    output_excel_path : str, pathlib.Path, or None, default None
+        Optional workbook path. When provided, writes sheets named
+        ``raw_data``, ``z_scores``, and ``economic_variables``.
+
+    Returns
+    -------
+    z_scores_df : pandas.DataFrame
+        Complete raw and winsorized z-score table.
+    economic_variables_df : pandas.DataFrame
+        Final winsorized economic-variable panel.
+
+    Construction sequence
+    ---------------------
+    The function reproduces the notebook exactly:
+
+    1. Compute raw and winsorized z-scores.
+    2. Keep only ``*_z_wins`` columns.
+    3. Remove the ``_z_wins`` suffix.
+    4. Drop ``sp500_return``.
+    5. Drop ``us_stock_bond_corr_120m_3m_overlap``.
+    6. Retain the inflation-adjusted stock-bond correlation.
+    """
+    z_scores_df = compute_z_scores(raw_data_df)
+
+    winsorized_columns = [
+        column
+        for column in z_scores_df.columns
+        if column.endswith("_z_wins")
+    ]
+
+    economic_variables_df = z_scores_df[winsorized_columns].copy()
+
+    economic_variables_df.columns = [
+        column.replace("_z_wins", "")
+        for column in economic_variables_df.columns
+    ]
+
+    economic_variables_df = economic_variables_df.drop(
+        columns=["sp500_return"],
+        errors="ignore",
+    )
+
+    economic_variables_df = economic_variables_df.drop(
+        columns=["us_stock_bond_corr_120m_3m_overlap"],
+        errors="ignore",
+    )
+
+    if output_excel_path is not None:
+        output_path = Path(output_excel_path)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+
+        with pd.ExcelWriter(output_path) as writer:
+            raw_data_df.to_excel(writer, sheet_name="raw_data")
+            z_scores_df.to_excel(writer, sheet_name="z_scores")
+            economic_variables_df.to_excel(
+                writer,
+                sheet_name="economic_variables",
+            )
+
+    return z_scores_df, economic_variables_df
+

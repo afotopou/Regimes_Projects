@@ -19,10 +19,17 @@ def compute_factor_timing_weights(
     economic_variables_df,
     start_date,
     percentile=20,
-    factor_cols=None
+    factor_cols=None,
+    exclusion_months=36,
 ):
     """
     Compute factor timing weights using distance_econ(data, T).
+
+    Parameters
+    ----------
+    exclusion_months : int, default 36
+        Exclude the most recent months before T from the historical distance
+        sample used to compute percentile cutoffs.
 
     Returns
     -------
@@ -86,14 +93,32 @@ def compute_factor_timing_weights(
         if distances_df.empty:
             continue
 
+        # Exclude the most recent months before T from percentile selection
+        exclusion_start = (
+            pd.Timestamp(T)
+            - pd.DateOffset(months=exclusion_months)
+        )
+
+        eligible_distances_df = distances_df.loc[
+            distances_df.index < exclusion_start
+        ].copy()
+
+        if eligible_distances_df.empty:
+            continue
+
+        distances = eligible_distances_df["distance"].dropna()
+
+        if distances.empty:
+            continue
+
         # Find closest historical months by percentile
         cutoff = np.percentile(
-            distances_df["distance"].dropna(),
+            distances,
             percentile
         )
 
-        M_perc = distances_df.loc[
-            distances_df["distance"] <= cutoff
+        M_perc = eligible_distances_df.loc[
+            eligible_distances_df["distance"] <= cutoff
         ].index
 
         if len(M_perc) == 0:
@@ -301,15 +326,24 @@ def compute_portfolio_returns(
     # Normalize portfolio weights
     # ------------------------------------------------------------
 
+
     if normalization == "gross":
 
         gross_exposure = shifted_weights.abs().sum(axis=1)
-        gross_exposure = gross_exposure.replace(0, np.nan)
-
+    
+        # Identify genuine zero-position portfolios
+        zero_position = gross_exposure == 0
+    
+        # Avoid division by zero
+        safe_exposure = gross_exposure.replace(0, np.nan)
+    
         normalized_weights = shifted_weights.div(
-            gross_exposure,
+            safe_exposure,
             axis=0,
         )
+
+        # A portfolio with no positions remains fully in cash
+        normalized_weights.loc[zero_position] = 0.0
 
     elif normalization == "net":
 
@@ -342,7 +376,8 @@ def compute_portfolio_returns(
             positive_sum = row[row > 0].sum()
 
             if positive_sum == 0:
-                normalized_weights.loc[date] = np.nan
+                # All-zero weights: preserve zero exposure
+                normalized_weights.loc[date] = 0.0
                 continue
 
             normalized_row = row.copy().astype(float)
@@ -559,9 +594,33 @@ def timing_success_analysis(
         transaction_cost=transaction_cost,
         turnover_method=turnover_method,
     )    
+   
+
+    # ------------------------------------------------------------
     # Long-only equal-weighted benchmark
-    return_B = ff6[factor_cols].mean(axis=1)
+    #
+    # Constant +1 target weights produce equal weights after
+    # gross normalization.
+    # ------------------------------------------------------------
+    
+    benchmark_weights_df = pd.DataFrame(
+        1.0,
+        index=ff6.index,
+        columns=factor_cols,
+    )
+    
+    return_B = compute_portfolio_returns(
+        weights_df=benchmark_weights_df,
+        ff6_df=ff6,
+        factor_cols=factor_cols,
+        normalization="gross",
+        transaction_cost=transaction_cost,
+        turnover_method=turnover_method,
+    )
+    
     return_B.name = "return_B"
+    
+    
 
     # Apply start date
     return_A = return_A.loc[return_A.index >= start_date]
@@ -620,8 +679,8 @@ def timing_success_analysis(
                 "benchmark_total_return": np.nan,
                 "portfolio_avg_return": np.nan,
                 "benchmark_avg_return": np.nan,
-                "avg_spread_A_minus_B": np.nan,
-                "total_spread_A_minus_B": np.nan,
+                "avg_spread_Port_minus_Bench": np.nan,
+                "total_spread_Port_minus_Bench": np.nan,
                 "factor timing" : np.nan,
             })
 
@@ -695,6 +754,7 @@ def _evaluate_summary_case_percentile(
     normalization,
     transaction_cost,
     turnover_method,
+    exclusion_months,
 ):
     """
     Evaluate one independent factor-case and percentile specification.
@@ -708,6 +768,7 @@ def _evaluate_summary_case_percentile(
         start_date=start_date,
         percentile=percentile,
         factor_cols=factor_cols,
+        exclusion_months=exclusion_months,
     )
 
     _, summary_df = timing_success_analysis(
@@ -789,6 +850,7 @@ def compute_summary_by_percentile(
     backend="loky",
     transaction_cost=None,
     turnover_method="simple",
+    exclusion_months=36,
 ):
     """
     Compute the factor-timing summary over factor cases and percentiles.
@@ -815,6 +877,8 @@ def compute_summary_by_percentile(
     backend : str, default "loky"
         Joblib backend. ``loky`` uses separate processes and is the recommended
         option for this CPU-bound calculation.
+    exclusion_months : int, default 36
+        Exclude the most recent months before T from percentile selection.
 
     Returns
     -------
@@ -858,6 +922,7 @@ def compute_summary_by_percentile(
             normalization,
             transaction_cost,
             turnover_method,
+            exclusion_months,
         )
         for case_name, columns in factor_cases.items()
         for percentile in percentiles

@@ -1896,6 +1896,7 @@ def fit_random_forest_factor_models_gen(
     equilibrium_label=None,
     return_weight_power=0.0,
     return_weight_epsilon=1e-8,
+    exclusion_months=36,
     random_state=42,
     n_jobs=-1,
 ):
@@ -1925,12 +1926,24 @@ def fit_random_forest_factor_models_gen(
     and Pi_i, sigma_i are progressive historical equilibrium estimates known
     at time i.
 
+    Similarity exclusion
+    --------------------
+    When use_distance_weights=True, observations within exclusion_months before
+    prediction month T are excluded from the RF training sample and therefore
+    from distance, time-decay, and return-magnitude weights. The default is 36
+    months. The plain use_distance_weights=False branch retains its existing
+    non-similarity training behavior and does not apply this exclusion.
+
     Returns
     -------
     predictions_df, results_df, diagnostics_df
     """
     if factor_cols is None:
         factor_cols = list(ff6_df.columns)
+
+    exclusion_months = int(exclusion_months)
+    if exclusion_months < 0:
+        raise ValueError("exclusion_months must be a non-negative integer.")
 
     equilibrium_spec = _get_equilibrium_spec_gen(
         equilibrium_data, equilibrium_label
@@ -2038,6 +2051,9 @@ def fit_random_forest_factor_models_gen(
                     "mean_time_weight": np.nan,
                     "mean_return_weight": data["w"].mean() if sample_weight is not None else np.nan,
                     "return_weight_power": return_weight_power,
+                    "exclusion_months": exclusion_months,
+                    "exclusion_applied": False,
+                    "eligible_train_n": len(data),
                     "equilibrium_label": equilibrium_label,
                     "equilibrium_method": equilibrium_method,
                     "equilibrium_period": time_decay_period,
@@ -2045,10 +2061,21 @@ def fit_random_forest_factor_models_gen(
                 })
 
         else:
-            X_train_all = econ.loc[train_idx]
-
             for T in test_idx:
                 x_T = econ.loc[T]
+
+                exclusion_start = (
+                    pd.Timestamp(T)
+                    - pd.DateOffset(months=exclusion_months)
+                )
+                eligible_train_idx = train_idx[
+                    train_idx < exclusion_start
+                ]
+
+                if len(eligible_train_idx) == 0:
+                    continue
+
+                X_train_all = econ.loc[eligible_train_idx]
 
                 distances = np.sqrt(((X_train_all - x_T) ** 2).sum(axis=1))
                 bandwidth = np.percentile(distances, bandwidth_percentile)
@@ -2066,12 +2093,12 @@ def fit_random_forest_factor_models_gen(
                     time_weights = pd.Series(2.0 ** (-age_months / time_decay_period), index=X_train_all.index)
 
                 if return_weight_power and float(return_weight_power) != 0.0:
-                    return_weights = (factor_z_forward.loc[train_idx].abs() + return_weight_epsilon) ** float(return_weight_power)
+                    return_weights = (factor_z_forward.loc[eligible_train_idx].abs() + return_weight_epsilon) ** float(return_weight_power)
                 else:
                     return_weights = pd.Series(1.0, index=X_train_all.index)
 
                 weights = distance_weights * time_weights * return_weights
-                y_train_all = y_forward.loc[train_idx, factor]
+                y_train_all = y_forward.loc[eligible_train_idx, factor]
 
                 data = pd.concat(
                     [X_train_all, y_train_all.rename("y"), weights.rename("w"),
@@ -2119,6 +2146,9 @@ def fit_random_forest_factor_models_gen(
                     "mean_time_weight": data["w_time"].mean(),
                     "mean_return_weight": data["w_return"].mean(),
                     "return_weight_power": return_weight_power,
+                    "exclusion_months": exclusion_months,
+                    "exclusion_applied": True,
+                    "eligible_train_n": len(data),
                     "equilibrium_label": equilibrium_label,
                     "equilibrium_method": equilibrium_method,
                     "equilibrium_period": time_decay_period,
@@ -2131,6 +2161,7 @@ def fit_random_forest_factor_models_gen(
             "date_T", "predicted_return_date", "factor", "bandwidth", "effective_n",
             "max_weight", "min_weight", "mean_weight", "mean_distance_weight",
             "mean_time_weight", "mean_return_weight", "return_weight_power",
+            "exclusion_months", "exclusion_applied", "eligible_train_n",
             "equilibrium_label", "equilibrium_method", "equilibrium_period", "oob_score",
         ])
 
@@ -2169,6 +2200,9 @@ def fit_random_forest_factor_models_gen(
             "equilibrium_period": time_decay_period,
             "return_weight_power": return_weight_power,
             "return_weight_epsilon": return_weight_epsilon,
+            "exclusion_months": exclusion_months,
+            "exclusion_applied": bool(use_distance_weights),
+            "eligible_train_n": factor_diag["eligible_train_n"].mean() if len(factor_diag) and "eligible_train_n" in factor_diag else np.nan,
             "equilibrium_method": equilibrium_method,
             "equilibrium_min_periods": equilibrium_min_periods,
             "bandwidth": factor_diag["bandwidth"].mean() if len(factor_diag) else np.nan,
@@ -2211,6 +2245,7 @@ def rolling_random_forest_ic_grid_search_gen(
     use_distance_weights_grid=(True,),
     return_weight_power_grid=(0.0,),
     return_weight_epsilon=1e-8,
+    exclusion_months=36,
     equilibrium_data=None,
     equilibrium_label=None,
     objective="mse",
@@ -2225,6 +2260,9 @@ def rolling_random_forest_ic_grid_search_gen(
 ):
     """
     Grid search over Random Forest parameters using rolling validation windows.
+
+    ``exclusion_months`` is a fixed similarity-sample convention, not a grid
+    hyperparameter. It is passed unchanged to every weighted RF fit.
 
     Backward compatibility
     ----------------------
@@ -2354,6 +2392,7 @@ def rolling_random_forest_ic_grid_search_gen(
                     distance_power=distance_power,
                     return_weight_power=return_weight_power,
                     return_weight_epsilon=return_weight_epsilon,
+                    exclusion_months=exclusion_months,
                     random_state=random_state,
                     n_jobs=rf_n_jobs,
                 )
@@ -2379,6 +2418,7 @@ def rolling_random_forest_ic_grid_search_gen(
                     "distance_power": distance_power,
                     "return_weight_power": return_weight_power,
                     "return_weight_epsilon": return_weight_epsilon,
+                    "exclusion_months": exclusion_months,
                     "equilibrium_label": equilibrium_label,
                     "equilibrium_method": equilibrium_method,
                     "equilibrium_period": time_decay_period,
@@ -2454,6 +2494,7 @@ def rolling_random_forest_ic_grid_search_gen(
                 "equilibrium_label": equilibrium_label,
                 "equilibrium_method": equilibrium_method,
                 "equilibrium_period": time_decay_period,
+                "exclusion_months": exclusion_months,
             }
             if factor_recovery_metadata is not None:
                 checkpoint_metadata.update(factor_recovery_metadata)
@@ -2478,6 +2519,7 @@ def rolling_random_forest_ic_grid_search_gen(
                     "distance_power",
                     "return_weight_power",
                     "return_weight_epsilon",
+                    "exclusion_months",
                     "equilibrium_label",
                     "equilibrium_method",
                     "equilibrium_period",
@@ -2508,6 +2550,7 @@ def rolling_random_forest_ic_grid_search_gen(
         "distance_power",
         "return_weight_power",
         "return_weight_epsilon",
+        "exclusion_months",
         "equilibrium_label",
         "equilibrium_method",
         "equilibrium_period",
@@ -2540,6 +2583,7 @@ def fit_best_random_forests_from_grid_gen(
     final_test_end="2025-12-31",
     equilibrium_data=None,
     equilibrium_label=None,
+    exclusion_months=36,
     random_state=42,
     n_jobs=-1,
 ):
@@ -2549,6 +2593,7 @@ def fit_best_random_forests_from_grid_gen(
     The returned results include all raw and BL/equilibrium-relative metrics
     computed on the final test period. If the selected parameter row contains
     objective weights, the corresponding test objective value is also reported.
+    ``exclusion_months`` is passed unchanged to the weighted RF fit.
     """
     all_preds = []
     all_results = []
@@ -2578,6 +2623,7 @@ def fit_best_random_forests_from_grid_gen(
             equilibrium_label=equilibrium_label,
             return_weight_power=float(row.get("return_weight_power", 0.0)),
             return_weight_epsilon=float(row.get("return_weight_epsilon", 1e-8)),
+            exclusion_months=exclusion_months,
             random_state=random_state,
             n_jobs=n_jobs,
         )
@@ -2680,6 +2726,7 @@ def yearly_walk_forward_random_forest_grid_search_timed_recoverable_gen(
     grid_kwargs=None,
     equilibrium_data=None,
     equilibrium_label=None,
+    exclusion_months=36,
     recovery=False,
     recovery_file=None,
     recovery_metadata=None,
@@ -2692,6 +2739,9 @@ def yearly_walk_forward_random_forest_grid_search_timed_recoverable_gen(
 ):
     """
     Yearly walk-forward Random Forest estimation with incremental recovery.
+
+    ``exclusion_months`` is applied consistently in both validation-grid fits
+    and final test fits whenever similarity weighting is enabled.
 
     Recovery architecture
     ---------------------
@@ -2876,6 +2926,7 @@ def yearly_walk_forward_random_forest_grid_search_timed_recoverable_gen(
                 windows=windows,
                 equilibrium_data=equilibrium_data,
                 equilibrium_label=equilibrium_label,
+                exclusion_months=exclusion_months,
                 factor_recovery_file=grid_checkpoint_file,
                 factor_recovery_metadata={
                     "validation_year": validation_year,
@@ -2883,6 +2934,7 @@ def yearly_walk_forward_random_forest_grid_search_timed_recoverable_gen(
                     "final_test_year": final_test_year,
                     "train_start": train_start,
                     "factor": factor,
+                    "exclusion_months": exclusion_months,
                 },
                 **grid_kwargs,
             )
@@ -2899,6 +2951,7 @@ def yearly_walk_forward_random_forest_grid_search_timed_recoverable_gen(
                 final_test_end=f"{final_test_year}-12-31",
                 equilibrium_data=equilibrium_data,
                 equilibrium_label=equilibrium_label,
+                exclusion_months=exclusion_months,
                 random_state=grid_kwargs.get("random_state", 42),
                 n_jobs=grid_kwargs.get("n_jobs", -1),
             )
@@ -2947,6 +3000,7 @@ def yearly_walk_forward_random_forest_grid_search_timed_recoverable_gen(
                 "equilibrium_label": equilibrium_label,
                 "equilibrium_method": equilibrium_method,
                 "equilibrium_period": equilibrium_period,
+                "exclusion_months": exclusion_months,
             }
             if recovery_metadata:
                 metadata.update(recovery_metadata)
@@ -3008,6 +3062,7 @@ def yearly_walk_forward_random_forest_grid_search_timed_recoverable_gen(
             "equilibrium_label": equilibrium_label,
             "equilibrium_method": equilibrium_method,
             "equilibrium_period": equilibrium_period,
+            "exclusion_months": exclusion_months,
             "recovery_dataset_dir": recovery_dataset_dir,
             "grid_results_storage": "Parquet only",
             "diagnostics_storage": "Parquet only",
@@ -3045,6 +3100,7 @@ def run_random_forest_walkforward_for_half_lives_gen(
     train_start="1978-01-01",
     factor_cols=None,
     grid_kwargs=None,
+    exclusion_months=36,
     recovery=False,
     recovery_dir="rf_recovery_gen",
 ):
@@ -3090,6 +3146,9 @@ def run_random_forest_walkforward_for_half_lives_gen(
     equilibrium_labels : sequence or None
         Labels to run.  None runs every key in equilibrium_data, preserving
         dictionary insertion order.
+
+    exclusion_months : int, default 36
+        Recent months excluded from similarity-weighted RF training.
 
     Returns
     -------
@@ -3150,6 +3209,7 @@ def run_random_forest_walkforward_for_half_lives_gen(
             grid_kwargs=grid_kwargs,
             equilibrium_data=equilibrium_data,
             equilibrium_label=label,
+            exclusion_months=exclusion_months,
             recovery=recovery,
             recovery_file=recovery_file,
             recovery_metadata={
@@ -3157,6 +3217,7 @@ def run_random_forest_walkforward_for_half_lives_gen(
                 "equilibrium_method": method,
                 "equilibrium_period": period,
                 "equilibrium_min_periods": spec.get("min_periods", None),
+                "exclusion_months": exclusion_months,
             },
         )
 
@@ -3168,6 +3229,7 @@ def run_random_forest_walkforward_for_half_lives_gen(
         results_df_labeled["equilibrium_label"] = label
         results_df_labeled["equilibrium_method"] = method
         results_df_labeled["equilibrium_period"] = period
+        results_df_labeled["exclusion_months"] = exclusion_months
 
         predictions_labeled = predictions_df.copy()
         predictions_labeled.columns = pd.MultiIndex.from_product(
@@ -3182,6 +3244,7 @@ def run_random_forest_walkforward_for_half_lives_gen(
             "equilibrium_label": label,
             "equilibrium_method": method,
             "equilibrium_period": period,
+            "exclusion_months": exclusion_months,
             "equilibrium_spec": spec,
             "target_df": target_df,
             "predictions": predictions_df,
@@ -3228,6 +3291,7 @@ def _run_one_half_life_case_gen(
     train_start,
     factor_cols,
     grid_kwargs,
+    exclusion_months,
     recovery,
     recovery_dir,
 ):
@@ -3261,6 +3325,7 @@ def _run_one_half_life_case_gen(
         grid_kwargs=grid_kwargs,
         equilibrium_data=equilibrium_data,
         equilibrium_label=equilibrium_label,
+        exclusion_months=exclusion_months,
         recovery=recovery,
         recovery_file=recovery_file,
         recovery_metadata={
@@ -3268,6 +3333,7 @@ def _run_one_half_life_case_gen(
             "equilibrium_method": method,
             "equilibrium_period": period,
             "equilibrium_min_periods": spec.get("min_periods", None),
+            "exclusion_months": exclusion_months,
         },
     )
 
@@ -3277,6 +3343,7 @@ def _run_one_half_life_case_gen(
     results_df_labeled["equilibrium_label"] = equilibrium_label
     results_df_labeled["equilibrium_method"] = method
     results_df_labeled["equilibrium_period"] = period
+    results_df_labeled["exclusion_months"] = exclusion_months
 
     predictions_labeled = predictions_df.copy()
     predictions_labeled.columns = pd.MultiIndex.from_product(
@@ -3288,6 +3355,7 @@ def _run_one_half_life_case_gen(
         "equilibrium_label": equilibrium_label,
         "equilibrium_method": method,
         "equilibrium_period": period,
+        "exclusion_months": exclusion_months,
         "equilibrium_spec": spec,
         "target_df": target_df,
         "predictions": predictions_df,
@@ -3312,6 +3380,7 @@ def run_random_forest_walkforward_for_half_lives_parallel_gen(
     train_start="1978-01-01",
     factor_cols=None,
     grid_kwargs=None,
+    exclusion_months=36,
     recovery=False,
     recovery_dir="rf_recovery_gen",
     n_half_life_jobs=2,
@@ -3322,6 +3391,9 @@ def run_random_forest_walkforward_for_half_lives_parallel_gen(
     ``n_half_life_jobs`` retains its historical parameter name so notebook
     calling patterns remain familiar; in this generalized module the parallel
     unit is an equilibrium specification rather than a raw half-life value.
+
+    ``exclusion_months`` defaults to 36 and is propagated unchanged through
+    validation and final similarity-weighted RF fits.
     """
     if equilibrium_labels is None:
         equilibrium_labels = list(equilibrium_data.keys())
@@ -3350,6 +3422,7 @@ def run_random_forest_walkforward_for_half_lives_parallel_gen(
             train_start,
             factor_cols,
             grid_kwargs_local,
+            exclusion_months,
             recovery,
             recovery_dir,
         )
@@ -3391,6 +3464,7 @@ def refit_monthly_from_best_params_gen(
     factor_cols=None,
     year_col="final_test_year",
     equilibrium_label_col="equilibrium_label",
+    exclusion_months=36,
     random_state=42,
     n_jobs=-1,
 ):
@@ -3417,7 +3491,9 @@ def refit_monthly_from_best_params_gen(
     -----------------
     The model uses X_t -> r_{t+1}. Therefore, to predict return month M,
     the predictor month is M-1 and the training sample only includes return
-    observations known through month M-1.
+    observations known through month M-1. When similarity weighting is enabled,
+    the most recent ``exclusion_months`` before each predictor month are also
+    excluded from the RF training sample.
 
     Returns
     -------
@@ -3501,6 +3577,7 @@ def refit_monthly_from_best_params_gen(
                     equilibrium_label=label,
                     return_weight_power=return_weight_power,
                     return_weight_epsilon=return_weight_epsilon,
+                    exclusion_months=exclusion_months,
                     random_state=random_state,
                     n_jobs=n_jobs,
                 )
@@ -3543,6 +3620,7 @@ def refit_monthly_from_best_params_gen(
                 "distance_power": float(row["distance_power"]),
                 "return_weight_power": return_weight_power,
                 "return_weight_epsilon": return_weight_epsilon,
+                "exclusion_months": exclusion_months,
                 "equilibrium_label": label,
                 "equilibrium_method": spec.get("method"),
                 "equilibrium_period": spec.get("period"),
@@ -3608,6 +3686,7 @@ def _refit_one_half_life_label_monthly_gen(
     train_start,
     factor_cols,
     year_col,
+    exclusion_months,
     random_state,
     n_jobs,
     verbose=True,
@@ -3669,6 +3748,7 @@ def _refit_one_half_life_label_monthly_gen(
                     equilibrium_label=label,
                     return_weight_power=return_weight_power,
                     return_weight_epsilon=return_weight_epsilon,
+                    exclusion_months=exclusion_months,
                     random_state=random_state,
                     n_jobs=n_jobs,
                 )
@@ -3710,6 +3790,7 @@ def _refit_one_half_life_label_monthly_gen(
                 "distance_power": float(row["distance_power"]),
                 "return_weight_power": return_weight_power,
                 "return_weight_epsilon": return_weight_epsilon,
+                "exclusion_months": exclusion_months,
                 "equilibrium_label": label,
                 "equilibrium_method": spec.get("method"),
                 "equilibrium_period": spec.get("period"),
@@ -3762,6 +3843,7 @@ def refit_monthly_from_best_params_parallel_gen(
     factor_cols=None,
     year_col="final_test_year",
     equilibrium_label_col="equilibrium_label",
+    exclusion_months=36,
     random_state=42,
     n_jobs=1,
     n_half_life_jobs=4,
@@ -3773,6 +3855,8 @@ def refit_monthly_from_best_params_parallel_gen(
     The parameter ``n_half_life_jobs`` retains its historical name for
     continuity with existing notebooks; each worker now processes one
     ``equilibrium_label`` from the precomputed generalized bundle.
+    ``exclusion_months`` defaults to 36 and is propagated to every monthly
+    similarity-weighted RF refit.
     """
     params = best_model_params_df.copy()
 
@@ -3801,6 +3885,7 @@ def refit_monthly_from_best_params_parallel_gen(
             train_start,
             factor_cols,
             year_col,
+            exclusion_months,
             random_state,
             n_jobs,
             verbose,

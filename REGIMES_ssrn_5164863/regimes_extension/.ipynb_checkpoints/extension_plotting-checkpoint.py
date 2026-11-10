@@ -87,12 +87,34 @@ def plot_factor_timing_performance(
     
     ff6 = ff6.loc[ff6.index >= common_start]
 
-    benchmark_returns = ff6[factor_cols].mean(axis=1)
-    benchmark_cum = (1 + benchmark_returns).cumprod()
 
+    # Long-only equal-weight benchmark
+    benchmark_weights_df = pd.DataFrame(
+        1.0,
+        index=ff6.index,
+        columns=factor_cols,
+    )
+    
+    benchmark_returns = compute_portfolio_returns(
+        weights_df=benchmark_weights_df,
+        ff6_df=ff6,
+        factor_cols=factor_cols,
+        normalization="gross",
+        transaction_cost=transaction_cost,
+        turnover_method=turnover_method,
+    )
+    
+    benchmark_returns = benchmark_returns.loc[
+        benchmark_returns.index >= common_start
+    ]
+    
+    benchmark_cum = (1 + benchmark_returns).cumprod()
+    
     benchmark_sharpe = annualized_sharpe(benchmark_returns)
     benchmark_sortino = annualized_sortino(benchmark_returns)
     benchmark_mdd = max_drawdown(benchmark_returns)
+
+
 
     traces = []
     trace_names = []

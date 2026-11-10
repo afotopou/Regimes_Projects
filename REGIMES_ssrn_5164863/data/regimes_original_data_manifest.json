@@ -1,0 +1,28 @@
+{
+  "saved_at_utc": "2026-10-29T22:15:11.431596+00:00",
+  "canonical_datasets": [
+    "raw_data_df",
+    "economic_variables_df",
+    "ff6_df"
+  ],
+  "pickle_files": {
+    "raw_data_df": "raw_data_df.pkl",
+    "economic_variables_df": "economic_variables_df.pkl",
+    "ff6_df": "ff6_df.pkl"
+  },
+  "excel_copies": true,
+  "shapes": {
+    "raw_data_df": [
+      1039,
+      9
+    ],
+    "economic_variables_df": [
+      1039,
+      7
+    ],
+    "ff6_df": [
+      750,
+      7
+    ]
+  }
+}

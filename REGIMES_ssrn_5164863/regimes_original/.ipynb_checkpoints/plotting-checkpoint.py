@@ -507,9 +507,9 @@ def plot_all_distance_histogram(
         yaxis_title="Count",
         height=600,
     )
-
-
-    return all_distance_econ_df
+    
+    #figure.show()
+    return all_distance_econ_df, figure
 
 
 def plot_distance_econ_ewma(
@@ -639,7 +639,8 @@ def plot_factor_timing_percentiles(
     start_date,
     percentiles,
     factor_cols=None,
-    normalization="gross"
+    normalization="gross",
+    exclusion_months=36,
     ):
     """
     Pure Plotly version. No ipywidgets required.
@@ -706,6 +707,7 @@ def plot_factor_timing_percentiles(
             start_date=start_date,
             percentile=p,
             factor_cols=factor_cols,
+            exclusion_months=exclusion_months,
         )
 
         portfolio_returns = compute_portfolio_returns(
@@ -818,6 +820,7 @@ def plot_summary_by_percentile(
     n_jobs=1,
     verbose=0,
     backend="loky",
+    exclusion_months=36,
 ):
     """
     Compute and plot timing summaries across factors and percentiles.
@@ -886,6 +889,8 @@ def plot_summary_by_percentile(
         n_jobs=n_jobs,
         verbose=verbose,
         backend=backend,
+        exclusion_months=exclusion_months,
+        
     )
 
     fig = go.Figure()
@@ -963,3 +968,387 @@ def plot_summary_by_percentile(
 
     return plot_df, fig
 
+
+"""
+Plotly Figure Export Utilities
+==============================
+
+Utilities for exporting interactive Plotly figures to static files,
+particularly vector PDF figures for LaTeX documents.
+
+The module provides three functions:
+
+1. make_plotly_filename
+   Generate a filesystem-safe filename from a figure title or dropdown
+   selection label. The default output directory is "figures" and the
+   default extension is "pdf".
+
+2. export_plotly_figure
+   Export a Plotly figure in its current Python-defined state.
+   All dropdown menus are removed from the exported copy.
+   The original figure remains unchanged.
+
+3. export_plotly_selection
+   Export a specific dropdown selection from a Plotly figure.
+   The selection can be specified by its label or zero-based index.
+   The function applies the selected trace visibility and supported
+   layout updates before removing all dropdown menus.
+
+Common Features
+---------------
+- Supported formats include PDF, SVG, and PNG.
+- Output filenames can be generated automatically.
+- Output directories are created if necessary.
+- Original interactive figures are never modified.
+- Dropdown menus are removed from saved figures.
+- Exported figures are not displayed again in Jupyter.
+- Export functions return the saved filename as a string.
+
+Examples
+--------
+Generate a filename:
+
+    filename = make_plotly_filename(
+        "Timing p=45",
+        directory="figures/timing",
+    )
+
+Export a figure without selecting a dropdown option:
+
+    export_plotly_figure(
+        fig,
+        filename="figures/economic_variables.pdf",
+    )
+
+Export a specific dropdown selection:
+
+    export_plotly_selection(
+        fig,
+        selection="us_equity_price_proxy",
+        filename="figures/us_equity_price_proxy.pdf",
+    )
+
+Export using an automatically generated filename:
+
+    export_plotly_selection(
+        fig,
+        selection="us_equity_price_proxy",
+    )
+
+Export all dropdown selections:
+
+    for i, button in enumerate(fig.layout.updatemenus[0].buttons):
+        export_plotly_selection(
+            fig,
+            selection=i,
+            filename=make_plotly_filename(
+                button.label,
+                directory="figures/economic_variables",
+            ),
+        )
+
+Notes
+-----
+- Exporting requires Plotly and Kaleido.
+- The REGIMES environment uses Plotly 5.9.0 and Kaleido 0.2.1.
+- Vector PDF is recommended for LaTeX publications.
+- Interactive dropdown selections made in the browser do not modify
+  the underlying Python figure object.
+- export_plotly_figure saves the Python-defined visibility state.
+- export_plotly_selection explicitly applies the requested selection.
+- Standard Plotly dropdown methods ('update', 'restyle', 'relayout')
+  are supported.
+- For figures containing multiple dropdown menus, use menu_index
+  to specify which menu controls the exported selection.
+- Generated filenames should be unique to avoid overwriting files.
+
+Integration
+-----------
+The utilities can be exposed through the package __init__.py:
+
+    from .plotting import (
+        make_plotly_filename,
+        export_plotly_figure,
+        export_plotly_selection,
+    )
+
+Existing plotting functions do not require modification, provided
+they return a Plotly figure object.
+
+All exports operate on deep copies of the supplied figures.
+"""
+
+
+
+
+
+
+import copy
+import re
+from pathlib import Path
+
+
+def make_plotly_filename(
+    name,
+    directory="figures",
+    extension="pdf",
+):
+    """
+    Create a safe filename from a title or dropdown label.
+    """
+
+    name = str(name).strip().lower()
+    name = re.sub(r"[^a-z0-9_-]+", "_", name)
+    name = re.sub(r"_+", "_", name).strip("_-")
+
+    if not name:
+        name = "figure"
+
+    extension = extension.lstrip(".")
+
+    return str(Path(directory) / f"{name}.{extension}")
+
+
+def export_plotly_figure(
+    fig,
+    filename=None,
+    width=1400,
+    height=750,
+    scale=1,
+    margin=None,
+):
+    """
+    Save a Plotly figure to PDF, SVG or PNG.
+
+    - Removes all Plotly dropdown menus.
+    - Does not modify the original figure.
+    - Does not display the exported figure.
+    - Automatically generates a filename if needed.
+
+    Returns the saved filename as a string.
+    """
+
+    fig_export = copy.deepcopy(fig)
+
+    # Remove ALL dropdown menus from exported figure
+    fig_export.layout.updatemenus = ()
+
+    if margin is None:
+        margin = dict(l=80, r=80, t=100, b=80)
+
+    fig_export.update_layout(
+        width=width,
+        height=height,
+        margin=margin,
+    )
+
+    if filename is None:
+        title = (
+            fig_export.layout.title.text
+            or "figure"
+        )
+        filename = make_plotly_filename(title)
+
+    output_path = Path(filename)
+    output_path.parent.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    fig_export.write_image(
+        str(output_path),
+        width=width,
+        height=height,
+        scale=scale,
+    )
+
+    print(f"Saved: {output_path}")
+
+    # Return filename, NOT figure
+    return str(output_path)
+
+
+def export_plotly_selection(
+    fig,
+    selection,
+    filename=None,
+    menu_index=0,
+    width=1400,
+    height=750,
+    scale=1,
+    margin=None,
+):
+    """
+    Save a specific Plotly dropdown selection.
+
+    - Applies the requested dropdown choice.
+    - Removes all dropdown menus.
+    - Does not modify the original figure.
+    - Does not display the exported figure.
+    - Automatically generates a filename if needed.
+
+    selection : str or int
+        Dropdown label or zero-based button index.
+
+    Returns the saved filename as a string.
+    """
+
+    fig_export = copy.deepcopy(fig)
+
+    menus = list(fig_export.layout.updatemenus or [])
+
+    if not menus:
+        raise ValueError(
+            "Figure contains no dropdown menus."
+        )
+
+    if not 0 <= menu_index < len(menus):
+        raise IndexError(
+            f"Invalid menu_index={menu_index}"
+        )
+
+    buttons = list(menus[menu_index].buttons)
+
+    # Identify requested dropdown button
+    if isinstance(selection, int):
+
+        if not 0 <= selection < len(buttons):
+            raise IndexError(
+                f"Invalid selection index: {selection}"
+            )
+
+        button = buttons[selection]
+
+    else:
+
+        matches = [
+            b for b in buttons
+            if b.label == selection
+        ]
+
+        if not matches:
+            available = [b.label for b in buttons]
+            raise ValueError(
+                f"Selection '{selection}' not found.\n"
+                f"Available: {available}"
+            )
+
+        button = matches[0]
+
+    method = button.method
+    args = list(button.args or [])
+
+    # Apply the dropdown operation
+    if method == "update":
+
+        fig_export.plotly_update(
+            restyle_data=args[0] if len(args) > 0 else {},
+            relayout_data=args[1] if len(args) > 1 else {},
+            trace_indexes=args[2] if len(args) > 2 else None,
+        )
+
+    elif method == "restyle":
+
+        fig_export.plotly_restyle(
+            restyle_data=args[0] if len(args) > 0 else {},
+            trace_indexes=args[1] if len(args) > 1 else None,
+        )
+
+    elif method == "relayout":
+
+        fig_export.plotly_relayout(
+            args[0] if args else {}
+        )
+
+    else:
+        raise ValueError(
+            f"Unsupported dropdown method: {method}"
+        )
+
+    # Generate filename from selected label
+    if filename is None:
+        filename = make_plotly_filename(button.label)
+
+    # Save figure, removing dropdowns
+    return export_plotly_figure(
+        fig=fig_export,
+        filename=filename,
+        width=width,
+        height=height,
+        scale=scale,
+        margin=margin,
+    )
+
+
+# Wrapper to export all figures
+
+def export_plotly_all(
+    fig,
+    directory="figures",
+    extension="pdf",
+    menu_index=0,
+    **kwargs,
+):
+    """
+    Export all dropdown selections, or the figure itself if no
+    dropdown exists.
+
+    Parameters
+    ----------
+    fig : plotly.graph_objects.Figure
+        Figure to export.
+    directory : str
+        Output directory.
+    extension : str
+        Output format (pdf, svg, png).
+    menu_index : int
+        Dropdown menu index.
+    **kwargs
+        Additional options passed to export functions
+        (width, height, scale, margin).
+
+    Returns
+    -------
+    list[str]
+        Paths of exported files.
+    """
+
+    saved_files = []
+
+    menus = list(fig.layout.updatemenus or [])
+
+    if menus:
+        buttons = menus[menu_index].buttons
+
+        for i, button in enumerate(buttons):
+
+            filename = make_plotly_filename(
+                button.label,
+                directory=directory,
+                extension=extension,
+            )
+
+            saved_files.append(
+                export_plotly_selection(
+                    fig,
+                    selection=i,
+                    filename=filename,
+                    menu_index=menu_index,
+                    **kwargs,
+                )
+            )
+
+    else:
+        saved_files.append(
+            export_plotly_figure(
+                fig,
+                filename=make_plotly_filename(
+                    fig.layout.title.text or "figure",
+                    directory=directory,
+                    extension=extension,
+                ),
+                **kwargs,
+            )
+        )
+
+    return saved_files

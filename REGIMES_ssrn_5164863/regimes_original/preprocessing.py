@@ -630,6 +630,55 @@ def build_regimes_original_raw_data(
     return raw_data_df
 
 
+def load_regimes_original_raw_data_from_csv(
+    input_csv_path: str | Path,
+) -> pd.DataFrame:
+    """
+    Load a previously saved REGIMES Original raw-data CSV.
+
+    Parameters
+    ----------
+    input_csv_path : str or pathlib.Path
+        Path to a CSV previously written from
+        ``build_regimes_original_raw_data()``.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Raw monthly macro/market panel with a sorted monthly-start
+        DatetimeIndex.
+
+    Notes
+    -----
+    This function performs no external API downloads. It is intended
+    to reload a cached raw-data file created by
+    ``build_regimes_original_raw_data()``.
+    """
+    input_path = Path(input_csv_path)
+
+    if not input_path.exists():
+        raise FileNotFoundError(input_path)
+
+    raw_data_df = pd.read_csv(
+        input_path,
+        index_col=0,
+        parse_dates=True,
+    )
+
+    raw_data_df.index = (
+        pd.to_datetime(raw_data_df.index)
+        .to_period("M")
+        .to_timestamp(how="start")
+    )
+
+    raw_data_df = raw_data_df.sort_index()
+
+    return raw_data_df
+
+
+
+
+
 def compare_raw_data_to_backup(
     new_raw_data_df: pd.DataFrame,
     backup_csv_path: str | Path,
@@ -734,16 +783,21 @@ def compare_raw_data_to_backup(
 
 def compute_z_scores(raw_data_df: pd.DataFrame) -> pd.DataFrame:
     """
-    Compute raw and winsorized z-scores for every raw economic variable.
-
+    Compute raw and winsorized rolling z-scores for every raw economic variable.
+    
     Methodology
     -----------
     For each column x_t:
-
+    
     1. Compute the 12-month change: x_t - x_(t-12).
-    2. Compute the rolling 120-month standard deviation of that change.
-    3. Divide the 12-month change by the rolling standard deviation.
-    4. Winsorize the result to the interval [-3, 3].
+    2. Compute the rolling 120-month mean of that change.
+    3. Compute the rolling 120-month standard deviation of that change.
+    4. Compute the rolling z-score:
+    
+           z_t = (diff_1y_t - rolling_mean_t) / rolling_std_t
+    
+    5. Winsorize the result to the interval [-3, 3].
+
 
     Parameters
     ----------
@@ -766,10 +820,12 @@ def compute_z_scores(raw_data_df: pd.DataFrame) -> pd.DataFrame:
 
     for column in raw_data_df.columns:
         series = raw_data_df[column]
-
         diff_1y = series - series.shift(12)
+
+        rolling_mean = diff_1y.rolling(120).mean()
         rolling_std = diff_1y.rolling(120).std()
-        z_score = diff_1y / rolling_std
+        
+        z_score = (diff_1y - rolling_mean) / rolling_std
 
         z_raw_df[column] = z_score
         z_wins_df[column] = z_score.clip(-3, 3)
