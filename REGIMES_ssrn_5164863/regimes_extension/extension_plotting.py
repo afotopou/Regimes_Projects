@@ -24,6 +24,7 @@ def plot_factor_timing_performance(
     plot_start_date=None,
     transaction_cost=None,
     turnover_method="simple",
+    plot_end_date=None,
 ):
     """
     Plot performance of multiple factor-timing weight dataframes.
@@ -43,6 +44,9 @@ def plot_factor_timing_performance(
 
     normalization : str
         Passed to compute_portfolio_returns().
+
+    plot_end_date : str or datetime-like or None, default "2025-12-31"
+        Last month included in plots and performance metrics. Pass None for no end-date limit.
 
     Returns
     -------
@@ -68,6 +72,13 @@ def plot_factor_timing_performance(
             .to_timestamp("M")
         )
 
+    if plot_end_date is not None:
+        plot_end_date = (
+            pd.to_datetime(plot_end_date)
+            .to_period("M")
+            .to_timestamp("M")
+        )
+
     # Benchmark starts from common range of all weight dfs
     all_weight_dates = []
 
@@ -86,6 +97,8 @@ def plot_factor_timing_performance(
         common_start = max(common_start, plot_start_date)
     
     ff6 = ff6.loc[ff6.index >= common_start]
+    if plot_end_date is not None:
+        ff6 = ff6.loc[ff6.index <= plot_end_date]
 
 
     # Long-only equal-weight benchmark
@@ -178,6 +191,11 @@ def plot_factor_timing_performance(
             transaction_cost=transaction_cost,
             turnover_method=turnover_method,
         )
+
+        if plot_end_date is not None:
+            portfolio_returns = portfolio_returns.loc[
+                portfolio_returns.index <= plot_end_date
+            ]
 
 
         common_dates = portfolio_returns.index.intersection(
