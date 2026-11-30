@@ -191,7 +191,7 @@ Example 6: Optimize one posterior
 
     optimization = optimize_bl_posterior(
         posterior_returns=posterior["posterior_returns"],
-        posterior_covariance=posterior["posterior_covariance"],
+        posterior_covariance=inputs["covariance"],
         objective="max_quadratic_utility",
         risk_aversion=3.0,
         weight_bounds=(-1.0, 1.0),
@@ -1141,14 +1141,16 @@ def optimize_bl_posterior(
     market_neutral: bool = False,
     additional_constraints: Optional[Sequence[Callable]] = None,
 ):
-    """Optimize a Black-Litterman posterior with CVXPY constraints.
+    """Optimize expected returns with a supplied risk covariance and CVXPY constraints.
 
     Parameters
     ----------
     posterior_returns : pandas.Series
         BL posterior expected returns.
     posterior_covariance : pandas.DataFrame
-        BL posterior covariance matrix.
+        Risk covariance used in portfolio optimization. The argument name is
+        retained for compatibility. The REGIMES backtests use the original
+        asset covariance Sigma_t, not the posterior predictive covariance.
     objective : {'max_quadratic_utility', 'max_sharpe', 'min_volatility'}
         Portfolio objective.
     risk_aversion : float
@@ -1177,7 +1179,7 @@ def optimize_bl_posterior(
     --------
     >>> optimization = optimize_bl_posterior(
     ...     posterior["posterior_returns"],
-    ...     posterior["posterior_covariance"],
+    ...     inputs["covariance"],
     ...     objective="max_quadratic_utility",
     ...     risk_aversion=3.0,
     ...     weight_bounds=(-1, 1),
@@ -1437,7 +1439,9 @@ def run_bl_portfolio_backtest_gen(
     -----------------
     For realized month t+1, the function uses the RF prediction indexed at
     t+1 and Pi_t/Sigma_t from the precomputed equilibrium bundle at information
-    month t. The optimized weights are applied to realized asset returns at t+1.
+    month t. Optimization uses the BL posterior mean and original Sigma_t;
+    the posterior predictive covariance is retained for diagnostics only.
+    The optimized weights are applied to realized asset returns at t+1.
     """
     assets = _month_end(asset_returns_df[list(asset_names)]).astype(float)
     p = build_view_matrix(asset_names, view_names, view_definitions)
@@ -1516,8 +1520,9 @@ def run_bl_portfolio_backtest_gen(
                 inputs["q_views"], inputs["confidences"], tau,
                 inputs["omega"], use_pypfopt_bl
             )
+            # Use the same original risk covariance as the equilibrium benchmark.
             opt = optimize_bl_posterior(
-                posterior["posterior_returns"], posterior["posterior_covariance"],
+                posterior["posterior_returns"], inputs["covariance"],
                 optimizer_objective, risk_aversion, risk_free_rate,
                 weight_bounds, net_exposure, gross_exposure_limit,
                 market_neutral, additional_constraints
@@ -2295,12 +2300,14 @@ def portfolio_performance_statistics(returns, periods_per_year=12, risk_free_rat
     periods_per_year : int
         Annualization frequency, normally 12 for monthly returns.
     risk_free_rate : float
-        Annual risk-free rate used in Sharpe and Sortino ratios.
+        Annual risk-free rate divided by periods_per_year for Sharpe and
+        Sortino. Use zero if the inputs are already excess returns.
 
     Returns
     -------
     pandas.Series
-        Total return, annualized return and volatility, Sharpe, Sortino,
+        Total return, annualized geometric return (CAGR), annualized sample
+        volatility, annualized arithmetic-excess-return Sharpe and Sortino,
         maximum drawdown, positive-period fraction, and observation count.
 
     Examples
@@ -2313,14 +2320,28 @@ def portfolio_performance_statistics(returns, periods_per_year=12, risk_free_rat
     wealth = (1 + r).cumprod()
     annual_return = wealth.iloc[-1] ** (periods_per_year / len(r)) - 1
     annual_vol = r.std(ddof=1) * np.sqrt(periods_per_year)
-    drawdown = wealth / wealth.cummax() - 1
-    downside = r[r < 0].std(ddof=1) * np.sqrt(periods_per_year)
+    drawdown = wealth / wealth.cummax().clip(lower=1.0) - 1
+
+    # Arithmetic excess returns and downside deviation, consistent with
+    # compute_simple_timing_stats in the RF-BL pipeline notebook.
+    excess_returns = r - risk_free_rate / periods_per_year
+    excess_std = excess_returns.std(ddof=1)
+    downside = np.sqrt(np.mean(np.minimum(excess_returns, 0.0) ** 2))
+    sharpe = (
+        excess_returns.mean() / excess_std * np.sqrt(periods_per_year)
+        if np.isfinite(excess_std) and excess_std > 0 else np.nan
+    )
+    sortino = (
+        excess_returns.mean() / downside * np.sqrt(periods_per_year)
+        if np.isfinite(downside) and downside > 0 else np.nan
+    )
+
     return pd.Series({
         "total_return": wealth.iloc[-1] - 1,
         "annualized_return": annual_return,
         "annualized_volatility": annual_vol,
-        "sharpe": (annual_return - risk_free_rate) / annual_vol if annual_vol > 0 else np.nan,
-        "sortino": (annual_return - risk_free_rate) / downside if pd.notna(downside) and downside > 0 else np.nan,
+        "sharpe": sharpe,
+        "sortino": sortino,
         "max_drawdown": drawdown.min(),
         "positive_period_fraction": (r > 0).mean(),
         "n_obs": len(r),
